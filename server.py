@@ -1,30 +1,60 @@
-import json, random, secrets, time, threading, os
+import json, secrets, time, threading, os, subprocess, tempfile, shutil
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 rooms={}; lock=threading.Lock()
-def puzzle(n, difficulty):
-    # Grow a connected polyomino without holes or diagonal pinches.
-    cells={(n//2,n//2)}
-    def edges(cs):
-        e=set()
-        for r,c in cs:
-            for x in [('h',r,c),('h',r+1,c),('v',r,c),('v',r,c+1)]:
-                if x in e:e.remove(x)
-                else:e.add(x)
-        return e
-    for _ in range(n*n*5):
-        if len(cells)>=int(n*n*.46):break
-        r,c=random.choice(tuple(cells)); dr,dc=random.choice([(1,0),(-1,0),(0,1),(0,-1)]); p=(r+dr,c+dc)
-        if p in cells or not all(0<=x<n for x in p):continue
-        new=cells|{p}; es=edges(new)
-        if valid_loop(es):cells=new
-    es=edges(cells)
-    clues = [[sum(x in es for x in [('h',r,c),('h',r+1,c),('v',r,c),('v',r,c+1)]) for c in range(n)] for r in range(n)]
-    # Hide a portion of clues; hard has fewer visible clues.
-    positions = [(r,c) for r in range(n) for c in range(n)]
-    random.shuffle(positions)
-    for r,c in positions[:int(n*n*(.55 if difficulty=="hard" else .25))]: clues[r][c]=None
-    return clues
+gen_lock=threading.Lock()
+seen=set()
+GEN_DIR=None
+GEN_BIN=None
+GEN_SOURCE = '#include <bits/stdc++.h>\nusing namespace std; mt19937 rng(73);\nstruct C {vector<int> e; unsigned short full=0,on[4]={};};\nstruct A {int j; unsigned short a[4]={},b[4]={};};\nstruct S{vector<unsigned short>d;vector<signed char>v;int left;};\nstruct Solver{\n int n,H,E,V; vector<C> cs;vector<vector<pair<int,int>>> inc;vector<vector<A>> arcs;vector<pair<int,int>> ends;\n int h(int r,int c){return r*n+c;}int w(int r,int c){return H+r*(n+1)+c;}\n void add(vector<int> e,bool vertex){C c;c.e=e;int j=cs.size();for(int m=0;m<(1<<e.size());m++){int p=__builtin_popcount((unsigned)m);if(!vertex||p==0||p==2)c.full|=1u<<m;for(int a=0;a<(int)e.size();a++)if(m>>a&1)c.on[a]|=1u<<m;}for(int a=0;a<(int)e.size();a++)inc[e[a]].push_back({j,a});cs.push_back(c);}\n Solver(int N):n(N){H=n*(n+1);E=2*H;V=(n+1)*(n+1);inc.resize(E);ends.resize(E);for(int r=0;r<=n;r++)for(int c=0;c<=n;c++){int a=r*(n+1)+c;vector<int> e;if(c)e.push_back(h(r,c-1));if(c<n){e.push_back(h(r,c));ends[h(r,c)]={a,a+1};}if(r)e.push_back(w(r-1,c));if(r<n){e.push_back(w(r,c));ends[w(r,c)]={a,a+n+1};}add(e,true);}for(int r=0;r<n;r++)for(int c=0;c<n;c++)add({h(r,c),h(r+1,c),w(r,c),w(r,c+1)},false);arcs.resize(cs.size());for(int i=0;i<(int)cs.size();i++){map<int,vector<pair<int,int>>> ov;for(int a=0;a<(int)cs[i].e.size();a++)for(auto [j,b]:inc[cs[i].e[a]])if(i!=j)ov[j].push_back({a,b});for(auto &[j,ab]:ov)if(ab.size()==2){A x;x.j=j;for(int s=0;s<4;s++){for(int m=0;m<(1<<cs[i].e.size());m++)if(((m>>ab[0].first)&1)==(s&1)&&((m>>ab[1].first)&1)==(s>>1))x.a[s]|=1u<<m;for(int m=0;m<(1<<cs[j].e.size());m++)if(((m>>ab[0].second)&1)==(s&1)&&((m>>ab[1].second)&1)==(s>>1))x.b[s]|=1u<<m;}arcs[i].push_back(x);}}}\n S init(vector<int>const& cl){S s;s.left=E;s.v.assign(E,-1);for(auto &c:cs)s.d.push_back(c.full);for(int i=0;i<n*n;i++)if(cl[i]>=0){unsigned short m=0;for(int p=0;p<16;p++)if(__builtin_popcount((unsigned)p)==cl[i])m|=1u<<p;s.d[V+i]=m;}return s;}\n bool prop(S &s,bool pairs,int force=-1,int val=0){vector<int>q;vector<char>in(cs.size());auto push=[&](int j){if(!in[j]){in[j]=1;q.push_back(j);}};auto setedge=[&](int e,int v){if(s.v[e]>=0)return s.v[e]==v;s.v[e]=v;s.left--;for(auto [j,a]:inc[e]){auto old=s.d[j];s.d[j]&=v?cs[j].on[a]:(unsigned short)~cs[j].on[a];if(!s.d[j])return false;if(old!=s.d[j])push(j);}return true;};if(force>=0){if(!setedge(force,val))return false;}else for(int j=0;j<(int)cs.size();j++)push(j);\n for(size_t k=0;k<q.size();k++){int j=q[k];in[j]=0;auto &c=cs[j];auto d=s.d[j];if(!d)return false;for(int a=0;a<(int)c.e.size();a++){if(!(d&c.on[a])){if(!setedge(c.e[a],0))return false;}else if(!(d&~c.on[a])){if(!setedge(c.e[a],1))return false;}}if(pairs)for(auto &x:arcs[j]){unsigned short allowed=0;for(int a=0;a<4;a++)if(d&x.a[a])allowed|=x.b[a];auto old=s.d[x.j];s.d[x.j]&=allowed;if(!s.d[x.j])return false;if(old!=s.d[x.j])push(x.j);}}\n vector<int>p(V),deg(V);iota(p.begin(),p.end(),0);auto root=[&](int a){while(p[a]!=a){p[a]=p[p[a]];a=p[a];}return a;};int cycle=-1;for(int e=0;e<E;e++)if(s.v[e]==1){auto [a,b]=ends[e];deg[a]++;deg[b]++;int x=root(a),y=root(b);if(x==y)cycle=a;else p[x]=y;}if(cycle>=0){int x=root(cycle);for(int i=0;i<V;i++)if(deg[i]&&root(i)!=x)return false;for(int e=0;e<E;e++)if(s.v[e]<0&&!setedge(e,0))return false;return true;}return s.left>0;}\n int simple(vector<int>const& cl,bool pairs){auto s=init(cl);return prop(s,pairs)?s.left:-1;}\n pair<int,int> probe(vector<int>const&cl,int budget=2000, vector<signed char>* solution=nullptr){auto s=init(cl);if(!prop(s,true))return {-1,0};int steps=0,attempts=0;while(s.left){vector<int>order;for(int e=0;e<E;e++)if(s.v[e]<0)order.push_back(e);sort(order.begin(),order.end(),[&](int a,int b){auto score=[&](int e){int t=0;for(auto [j,k]:inc[e])t+=__builtin_popcount((unsigned)s.d[j]);return t;};return score(a)<score(b);});bool progress=false;for(int e:order){if(++attempts>budget)return {s.left,steps};auto a=s,b=s;bool x=prop(a,true,e,0),y=prop(b,true,e,1);if(!x&&!y)return {-1,steps};if(!x||!y){s=x?move(a):move(b);progress=true;break;}for(int f:order)if(s.v[f]<0&&a.v[f]>=0&&a.v[f]==b.v[f]){if(!prop(s,true,f,a.v[f]))return {-1,steps};progress=true;}if(progress)break;}if(!progress)return {s.left,steps};steps++;}if(solution)*solution=s.v;return {0,steps};}\n vector<int> make(){vector<int> a(n*n);a[rng()%(n*n)]=1;int area=1;auto in=[&](int r,int c){return r>=0&&c>=0&&r<n&&c<n&&a[r*n+c];};auto conn=[&](int v){vector<int>q;vector<char>seen(n*n);int count=0;for(int i=0;i<n*n;i++)if(a[i]==v){count++;if((v&&q.empty())||(!v&&(i/n==0||i/n==n-1||i%n==0||i%n==n-1))){seen[i]=1;q.push_back(i);}}for(size_t k=0;k<q.size();k++){int i=q[k],r=i/n,c=i%n;int dr[]={1,-1,0,0},dc[]={0,0,1,-1};for(int t=0;t<4;t++){int y=r+dr[t],x=c+dc[t],j=y*n+x;if(y>=0&&x>=0&&y<n&&x<n&&!seen[j]&&a[j]==v){seen[j]=1;q.push_back(j);}}}return (int)q.size()==count;};for(int t=0;t<n*n*40;t++){int i=rng()%(n*n),r=i/n,c=i%n,old=a[i];if(old&&area<n*n*.40)continue;if(!old&&area>n*n*.60)continue;int adj=in(r-1,c)+in(r+1,c)+in(r,c-1)+in(r,c+1);if(!old&&!adj)continue;if(old&&adj==4)continue;a[i]=!old;bool safe=true;for(int y=r;y<=r+1;y++)for(int x=c;x<=c+1;x++){bool b=in(y-1,x-1),d=in(y-1,x),e=in(y,x-1),f=in(y,x);if(b==f&&d==e&&b!=d)safe=false;}if(!safe||!conn(old?1:0)){a[i]=old;continue;}area+=old?-1:1;}vector<int>cl;for(int r=0;r<n;r++)for(int c=0;c<n;c++){bool b=in(r,c);cl.push_back((b!=in(r-1,c))+(b!=in(r+1,c))+(b!=in(r,c-1))+(b!=in(r,c+1)));}return cl;}\n};\n\nint main(int argc,char**argv){\n if(argc!=4)return 2;\n int n=atoi(argv[1]); bool hard=string(argv[2])=="hard";\n rng.seed(stoul(argv[3])); Solver s(n);\n for(int t=0;t<100;t++){\n  auto cl=s.make();\n  if(*max_element(cl.begin(),cl.end())>3||s.simple(cl,true)!=0)continue;\n  vector<int> ids(n*n); iota(ids.begin(),ids.end(),0); shuffle(ids.begin(),ids.end(),rng);\n  for(int i:ids){int v=cl[i];cl[i]=-1;if(s.simple(cl,true)!=0)cl[i]=v;}\n  if(s.simple(cl,false)<n*n/15)continue;\n  if(hard){\n   shuffle(ids.begin(),ids.end(),rng);int extra=0,steps=0;\n   for(int i:ids){if(cl[i]<0)continue;int v=cl[i];cl[i]=-1;auto [l,k]=s.probe(cl,900);if(l||k>60)cl[i]=v;else{extra++;steps=k;}if(extra>=max(4,n*n/35)&&steps>=5)break;}\n   if(steps<5||s.simple(cl,true)<n*n/15)continue;\n  }\n  vector<signed char> sol;auto [left,steps]=s.probe(cl,4000,&sol);\n  if(left||sol.size()!=s.E)continue;\n  for(int v:cl)cout<<(v<0?\'.\':char(\'0\'+v));cout<<\'\\n\';\n  for(auto v:sol)cout<<int(v);cout<<\'\\n\';return 0;\n }\n return 3;\n}\n'
+
+class GenerationError(Exception): pass
+
+def init_generator():
+    global GEN_DIR, GEN_BIN
+    if GEN_BIN is not None: return
+    GEN_DIR=tempfile.TemporaryDirectory(prefix='loop-generator-')
+    src=Path(GEN_DIR.name)/'generator.cpp'
+    src.write_text(GEN_SOURCE)
+    target=Path(GEN_DIR.name)/'generator'
+    compiler=shutil.which('g++')
+    if not compiler: raise RuntimeError('g++ compiler missing')
+    subprocess.run([compiler,'-std=c++17','-O2',str(src),'-o',str(target)],check=True,timeout=120)
+    GEN_BIN=target
+
+def canonical(grid):
+    out=[]
+    for g in (grid,[r[::-1] for r in grid]):
+        for _ in range(4):
+            out.append(''.join('.' if v is None else str(v) for row in g for v in row))
+            g=[list(r) for r in zip(*g[::-1])]
+    return min(out)
+
+def puzzle(n,difficulty):
+    if not gen_lock.acquire(blocking=False):
+        raise GenerationError('다른 퍼즐을 생성 중입니다. 잠시 후 다시 시도해 주세요.')
+    try:
+        init_generator()
+        deadline=time.monotonic()+45
+        for _ in range(5):
+            remaining=deadline-time.monotonic()
+            if remaining<=0: break
+            try:
+                p=subprocess.run([str(GEN_BIN),str(n),difficulty,str(secrets.randbits(32))],capture_output=True,text=True,timeout=remaining,check=True)
+            except (subprocess.TimeoutExpired,subprocess.CalledProcessError): break
+            raw,bits=p.stdout.splitlines()
+            if len(raw)!=n*n or len(bits)!=2*n*(n+1): continue
+            grid=[[None if ch=='.' else int(ch) for ch in raw[r*n:(r+1)*n]] for r in range(n)]
+            edges=[('h',r,c) for r in range(n+1) for c in range(n)]+[('v',r,c) for r in range(n) for c in range(n+1)]
+            board={f'{d},{r},{c}':[1,0] for (d,r,c),b in zip(edges,bits) if b=='1'}
+            if not solved(board,grid): continue
+            key=(n,difficulty,canonical(grid))
+            if key in seen: continue
+            seen.add(key)
+            return grid
+        raise GenerationError('새 퍼즐 생성에 실패했습니다. 다시 시도해 주세요.')
+    finally: gen_lock.release()
+
 def valid_loop(es):
     adj={}
     for d,r,c in es:
@@ -44,16 +74,26 @@ class Handler(BaseHTTPRequestHandler):
         b=json.dumps(obj).encode();self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b)
     def do_GET(self):
         if self.path.split('?')[0]=='/':
-            b=Path(__file__).with_name('index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(b)
+            html=Path(__file__).with_name('index.html').read_text(encoding='utf-8')
+            old="async function enter(action,data){try{session=await api(action,data);"
+            new="async function enter(action,data){if($('create').disabled)return;$('create').disabled=true;$('join').disabled=true;$('error').textContent=action==='/create'?'새 퍼즐 생성 및 검증 중…':'접속 중…';try{session=await api(action,data);"
+            if old in html:
+                html=html.replace(old,new,1).replace("timer=setInterval(poll,450)}catch(e){error(e)}}","timer=setInterval(poll,450)}catch(e){error(e)}finally{$('create').disabled=false;$('join').disabled=false}}",1)
+            b=html.encode('utf-8');self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(b)
         else:self.send({},404)
     def do_POST(self):
         try:
             d=json.loads(self.rfile.read(min(int(self.headers.get('Content-Length','0')),20000))); action=self.path
-            with lock:
-                if action=='/create':
-                    n=int(d['n']); mode=d['mode'];difficulty=d.get('difficulty','normal');assert n in (15,20) and mode in ('coop','race') and difficulty in ('normal','hard')
+            if action=='/create':
+                n=int(d['n']); mode=d['mode'];difficulty=d.get('difficulty','normal')
+                assert n in (15,20) and mode in ('coop','race') and difficulty in ('normal','hard')
+                clues=puzzle(n,difficulty)
+                with lock:
                     code=secrets.token_hex(3).upper();token=secrets.token_hex(16)
-                    rooms[code]={'n':n,'mode':mode,'difficulty':difficulty,'clues':puzzle(n,difficulty),'players':[token],'boards':[{},{}],'start':None,'winner':None};return self.send({'code':code,'token':token})
+                    while code in rooms: code=secrets.token_hex(3).upper()
+                    rooms[code]={'n':n,'mode':mode,'difficulty':difficulty,'clues':clues,'players':[token],'boards':[{},{}],'start':None,'winner':None}
+                return self.send({'code':code,'token':token})
+            with lock:
                 code=d['code'].upper(); room=rooms.get(code)
                 if not room:return self.send({'error':'방을 찾을 수 없습니다.'},404)
                 if action=='/join':
@@ -69,5 +109,8 @@ class Handler(BaseHTTPRequestHandler):
                     if solved(board,room['clues']):room['winner']='coop' if room['mode']=='coop' else p;room['end']=time.time()
                 elif action not in ('/state','/move'):return self.send({},404)
                 return self.send({'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'clues':room['clues'],'board':board,'p':p,'count':len(room['players']),'start':room['start'],'winner':room['winner'],'elapsed':int(room.get('end',time.time())-room['start']) if room['start'] else 0,'opponent':sum(v[0]==1 for v in room['boards'][1-p].values()) if room['mode']=='race' else None})
+        except GenerationError as e:self.send({'error':str(e)},503)
         except Exception:self.send({'error':'잘못된 요청입니다.'},400)
-if __name__=='__main__':ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT',8000))),Handler).serve_forever()
+if __name__=='__main__':
+    init_generator()
+    ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT',8000))),Handler).serve_forever()
