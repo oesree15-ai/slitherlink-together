@@ -79,7 +79,7 @@ class Handler(BaseHTTPRequestHandler):
             new="async function enter(action,data){if($('create').disabled)return;$('create').disabled=true;$('join').disabled=true;$('error').textContent=action==='/create'?'새 퍼즐 생성 및 검증 중…':'접속 중…';try{session=await api(action,data);"
             if old in html:
                 html=html.replace(old,new,1).replace("timer=setInterval(poll,450)}catch(e){error(e)}}","timer=setInterval(poll,450)}catch(e){error(e)}finally{$('create').disabled=false;$('join').disabled=false}}",1)
-            b=html.encode('utf-8');self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(b)
+            b=html.encode('utf-8');self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b)
         else:self.send({},404)
     def do_POST(self):
         try:
@@ -91,14 +91,16 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     code=secrets.token_hex(3).upper();token=secrets.token_hex(16)
                     while code in rooms: code=secrets.token_hex(3).upper()
-                    rooms[code]={'n':n,'mode':mode,'difficulty':difficulty,'clues':clues,'players':[token],'boards':[{},{}],'start':None,'winner':None}
+                    rooms[code]={'n':n,'mode':mode,'difficulty':difficulty,'clues':clues,'players':[token],'boards':[{},{}],'start':time.time() if mode=='coop' else None,'winner':None}
                 return self.send({'code':code,'token':token})
             with lock:
                 code=d['code'].upper(); room=rooms.get(code)
                 if not room:return self.send({'error':'방을 찾을 수 없습니다.'},404)
                 if action=='/join':
                     if len(room['players'])>=2:return self.send({'error':'방이 가득 찼습니다.'},409)
-                    token=secrets.token_hex(16);room['players'].append(token);room['start']=time.time();return self.send({'code':code,'token':token})
+                    token=secrets.token_hex(16);room['players'].append(token)
+                    if room['mode']=='race':room['start']=time.time()
+                    return self.send({'code':code,'token':token})
                 if d.get('token') not in room['players']:return self.send({'error':'접근 권한이 없습니다.'},403)
                 p=room['players'].index(d['token']); idx=0 if room['mode']=='coop' else p; board=room['boards'][idx]
                 if action=='/move' and room['start'] and room['winner'] is None:
@@ -108,7 +110,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:board.pop(k,None)
                     if solved(board,room['clues']):room['winner']='coop' if room['mode']=='coop' else p;room['end']=time.time()
                 elif action not in ('/state','/move'):return self.send({},404)
-                return self.send({'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'clues':room['clues'],'board':board,'p':p,'count':len(room['players']),'start':room['start'],'winner':room['winner'],'elapsed':int(room.get('end',time.time())-room['start']) if room['start'] else 0,'opponent':sum(v[0]==1 for v in room['boards'][1-p].values()) if room['mode']=='race' else None})
+                return self.send({'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],'board':board,'p':p,'count':len(room['players']),'start':room['start'],'winner':room['winner'],'elapsed':int(room.get('end',time.time())-room['start']) if room['start'] else 0,'opponent':sum(v[0]==1 for v in room['boards'][1-p].values()) if room['mode']=='race' else None})
         except GenerationError as e:self.send({'error':str(e)},503)
         except Exception:self.send({'error':'잘못된 요청입니다.'},400)
 if __name__=='__main__':

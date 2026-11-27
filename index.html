@@ -1,7 +1,7 @@
-<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Loop Together</title><style>
+<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Loop Together V6</title><style>
 *{box-sizing:border-box}body{margin:0;background:#f3f5fa;color:#18243a;font:16px system-ui,sans-serif}main{max-width:1050px;margin:auto;padding:16px}h1{letter-spacing:-1.5px;margin:0}small{color:#65748a}section{background:white;border:1px solid #dce2ec;border-radius:18px;padding:16px;margin:16px 0}button,input,select{font:inherit;padding:10px 14px;border:1px solid #cbd5e1;border-radius:10px;background:white;color:inherit}button{cursor:pointer}button.primary,button.active{background:#253d75;color:white;border-color:#253d75}input{width:135px;text-transform:uppercase}#boardWrap{display:flex;justify-content:center;align-items:center;width:100%;overflow:hidden}#board{width:100%;max-width:900px;height:auto;touch-action:manipulation;display:block}#status{font-weight:700;margin:10px 0}.line{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0}#error{color:#b91c1c}svg text{user-select:none}[hidden]{display:none!important}.pill{display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border-radius:999px;background:#eef2ff;color:#334155;font-weight:600}.hint{line-height:1.5}.toolbox{display:flex;gap:8px;flex-wrap:wrap}.ghost{background:#f8fafc}@media (max-width:700px){main{padding:10px}section{padding:14px;border-radius:14px}button,input,select{padding:9px 12px;font-size:15px}input{width:120px}small{font-size:13px}}
 
-body.playing main{padding:8px;max-width:1050px}body.playing main>small,body.playing main>h1,body.playing main>p:not(#error),body.playing #rules{display:none}body.playing #game{margin:0;padding:8px;border-radius:12px}#game .line{margin:5px 0;gap:5px}#game button{padding:6px 9px;font-size:13px}#game #status{margin:4px 0;font-size:14px}#game #room{font-size:13px}#game #info,#controlHint{font-size:12px}#error:empty{display:none}#board{touch-action:pan-x pan-y pinch-zoom;flex:none}#boardWrap{overflow:visible}#game .toolbox{align-items:center}#controlHint{display:block;margin:4px 0}#game .active{background:#253d75;color:white}#game [aria-pressed="true"]{background:#253d75;color:white;border-color:#253d75}
+body.playing main{padding:8px;max-width:1050px}body.playing main>small,body.playing main>h1,body.playing main>p:not(#error),body.playing #rules{display:none}body.playing #game{margin:0;padding:8px;border-radius:12px}#game .line{margin:5px 0;gap:5px}#game button{padding:6px 9px;font-size:13px}#game #status{margin:4px 0;font-size:14px}#game #room{font-size:13px}#game #info,#controlHint{font-size:12px}#error:empty{display:none}#board{touch-action:manipulation;flex:none;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;cursor:pointer}#boardWrap{overflow:visible}#game .toolbox{align-items:center}#controlHint{display:block;margin:4px 0}#game .active{background:#253d75;color:white}#game [aria-pressed="true"]{background:#253d75;color:white;border-color:#253d75}
 </style><main><small>2 PLAYER PUZZLE</small><h1>Loop Together</h1><p>친구와 함께 잇거나, 먼저 완성하거나.</p><section id="lobby"><b>새 게임</b><div class="line"><select id="mode"><option value="coop">협동 모드</option><option value="race">경쟁 모드</option></select><select id="size"><option>15</option><option>20</option></select><select id="difficulty"><option value="normal">노말</option><option value="hard">하드</option></select><button class="primary" id="create">방 만들기</button></div><b>친구 방 참가</b><div class="line"><input id="code" placeholder="방 코드" maxlength="6"><button id="join">참가</button></div></section><section id="game" hidden><div class="line"><b id="room"></b><button id="share">초대 링크 복사</button><button id="leave">나가기</button></div><div id="status"></div><small id="info"></small><div class="line toolbox" role="group" aria-label="입력 방식"><button id="cycleMode" aria-pressed="true">순환 모드</button><button id="directMode" aria-pressed="false">개별 모드</button><button id="resetView" class="ghost">화면 맞춤</button></div><div class="line toolbox" id="directTools" hidden role="group" aria-label="개별 도구"><button id="line" aria-pressed="true">━ 선 긋기</button><button id="cross" aria-pressed="false">× X 표시</button><button id="erase" aria-pressed="false">지우기</button></div><small id="controlHint">빈칸 → 선 → X → 빈칸</small><div id="boardWrap"><svg id="board" aria-label="슬리더링크 퍼즐"></svg></div></section><p id="error"></p><section id="rules"><b>게임 규칙</b><p>숫자 주변 네 변 중 숫자만큼 선을 그으세요. 모든 선은 갈라지거나 교차하지 않는 하나의 닫힌 고리를 이루어야 합니다.</p><small>협동: 파란색과 주황색으로 각 플레이어의 선을 표시합니다. 경쟁: 상대의 판은 보이지 않습니다.</small></section></main><script>
 const $=id=>document.getElementById(id);let session=null,state=null,busy=false,timer,mode='cycle',tool=1;const pending=[];
 try{mode=localStorage.getItem('loopInputMode')==='direct'?'direct':'cycle';const savedTool=localStorage.getItem('loopInputTool');if(['0','1','2'].includes(savedTool))tool=Number(savedTool)}catch{}
@@ -25,7 +25,7 @@ const ns='http://www.w3.org/2000/svg';function el(tag,attrs,txt){const e=documen
 function fitBoard(){const wrap=$('boardWrap'),board=$('board');if(!state||$('game').hidden)return;const top=wrap.getBoundingClientRect().top+window.scrollY;const available=Math.max(150,window.innerHeight-top-18);const size=Math.min(wrap.clientWidth,available,900);board.style.width=`${size}px`;board.style.maxWidth='100%';}
 function render(redraw=true){const s=state,n=s.n;const L=n>=20?34:42,m=n>=20?14:16;const clueFont=n>=20?23:27;const crossFont=n>=20?23:26;const lineThin=n>=20?1.25:1.5;const lineBold=n>=20?4:5;
  $('room').textContent=`방 ${session.code} · ${s.mode==='coop'?'협동':'경쟁'} · ${s.n}×${s.n} ${s.difficulty==='hard'?'하드':'노말'}`;
- $('status').textContent=s.winner!==null?(s.winner==='coop'?'🎉 함께 완성!':s.winner===s.p?'🏆 승리!':'친구가 먼저 완성했어요!'):s.start?'게임 진행 중':'친구 입장 대기 중';
+ $('status').textContent=s.winner!==null?(s.winner==='coop'?'🎉 함께 완성!':s.winner===s.p?'🏆 승리!':'친구가 먼저 완성했어요!'):s.start?(s.mode==='coop'&&s.count<2?'혼자 먼저 풀 수 있어요 · 친구 입장 대기 중':'게임 진행 중'):'두 명이 입장하면 시작됩니다';
  $('info').textContent=`${s.count}/2명 · ${Math.floor(s.elapsed/60)}분 ${s.elapsed%60}초`+(s.mode==='race'?` · 상대가 그은 선 ${s.opponent}개`:` · 내 색상 ${s.p===0?'파란색':'주황색'}`);
  if(!redraw){fitBoard();return}
  const b=$('board');b.setAttribute('viewBox',`0 0 ${n*L+2*m} ${n*L+2*m}`);b.replaceChildren();
@@ -34,13 +34,35 @@ function render(redraw=true){const s=state,n=s.n;const L=n>=20?34:42,m=n>=20?14:
    const x=m+c*L,y=m+r*L,X=x+(d==='h'?L:0),Y=y+(d==='v'?L:0),v=s.board[[d,r,c]],color=v?.[1]===1?'#e87924':'#2563eb';
    el('line',{x1:x,y1:y,x2:X,y2:Y,stroke:v?.[0]===1?color:'#e5eaf1','stroke-width':v?.[0]===1?lineBold:lineThin,'stroke-linecap':'round'});
    if(v?.[0]===2)el('text',{x:(x+X)/2,y:(y+Y)/2+crossFont/3,'text-anchor':'middle',fill:color,'font-size':crossFont,'font-weight':'700'},'×');
-   const hit=el('line',{x1:x+(X-x)*.1,y1:y+(Y-y)*.1,x2:X-(X-x)*.1,y2:Y-(Y-y)*.1,stroke:'transparent','stroke-width':Math.max(18,L*.42),style:'cursor:pointer'});
-   hit.onclick=()=>move(d,r,c);
-   hit.oncontextmenu=e=>{e.preventDefault();move(d,r,c,2)}
+   
  }
  for(let r=0;r<=n;r++)for(let c=0;c<=n;c++)el('circle',{cx:m+c*L,cy:m+r*L,r:n>=20?2.4:3,fill:'#34435a','pointer-events':'none'});
  fitBoard();
 }
+// Keep event handlers on the SVG root; redraws cannot remove the tap target.
+const boardEl=$('board');
+function edgeAt(clientX,clientY){
+ if(!state||!state.start||state.winner!==null)return null;
+ const matrix=boardEl.getScreenCTM();if(!matrix)return null;
+ const pt=boardEl.createSVGPoint();pt.x=clientX;pt.y=clientY;
+ const p=pt.matrixTransform(matrix.inverse()),n=state.n,L=n>=20?34:42,m=n>=20?14:16;
+ const x=(p.x-m)/L,y=(p.y-m)/L;
+ if(x<-.3||y<-.3||x>n+.3||y>n+.3)return null;
+ const candidates=[];
+ const hr=Math.max(0,Math.min(n,Math.round(y))),hc=Math.max(0,Math.min(n-1,Math.floor(x)));
+ const vr=Math.max(0,Math.min(n-1,Math.floor(y))),vc=Math.max(0,Math.min(n,Math.round(x)));
+ candidates.push({d:'h',r:hr,c:hc,dist:Math.hypot(y-hr,x-Math.max(hc,Math.min(hc+1,x)))});
+ candidates.push({d:'v',r:vr,c:vc,dist:Math.hypot(x-vc,y-Math.max(vr,Math.min(vr+1,y)))});
+ candidates.sort((a,b)=>a.dist-b.dist);return candidates[0].dist<=.44?candidates[0]:null;
+}
+let tap=null;const pointers=new Set();
+boardEl.addEventListener('pointerdown',e=>{pointers.add(e.pointerId);if(pointers.size!==1){tap=null;return}if(e.button!==0)return;tap={id:e.pointerId,x:e.clientX,y:e.clientY};});
+boardEl.addEventListener('pointermove',e=>{if(tap?.id===e.pointerId&&Math.hypot(e.clientX-tap.x,e.clientY-tap.y)>10)tap=null;});
+boardEl.addEventListener('pointerup',e=>{const t=tap;tap=null;pointers.delete(e.pointerId);if(!t||t.id!==e.pointerId||Math.hypot(e.clientX-t.x,e.clientY-t.y)>10)return;const a=edgeAt(e.clientX,e.clientY);if(a)move(a.d,a.r,a.c);});
+boardEl.addEventListener('pointercancel',e=>{tap=null;pointers.delete(e.pointerId)});
+window.addEventListener('pointerup',e=>{pointers.delete(e.pointerId);if(tap?.id===e.pointerId)tap=null});
+window.addEventListener('pointercancel',e=>{pointers.delete(e.pointerId);tap=null});
+boardEl.addEventListener('contextmenu',e=>{e.preventDefault();if(e.pointerType==='touch')return;const a=edgeAt(e.clientX,e.clientY);if(a)move(a.d,a.r,a.c,2)});
 window.addEventListener('resize',fitBoard);setControls();
 try{const saved=JSON.parse(localStorage.getItem('loopSession'));if(saved&&(!$('code').value||$('code').value===saved.code)){session=saved;showGame();poll();timer=setInterval(poll,450)}}catch{}
 </script></html>
