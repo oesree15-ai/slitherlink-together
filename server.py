@@ -1,4 +1,4 @@
-import json, secrets, time, threading, os, subprocess, tempfile, shutil
+import json, secrets, time, threading, os, subprocess, tempfile, shutil, traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 rooms={}; lock=threading.Lock()
@@ -151,13 +151,29 @@ def view(room,p,now):
             'opponents':[{'p':i,'lines':sum(v[0]==1 for v in room['boards'][i].values()),'active':player_active(x,now)} for i,x in enumerate(room['players']) if i!=p and x is not None] if room['mode']=='race' else []}
 
 class Handler(BaseHTTPRequestHandler):
+    def _write(self,b,status,content_type):
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type',content_type)
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Length',str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError,TimeoutError):
+            # The client went away. Never send another response on a dead socket.
+            self.close_connection=True
     def send(self,obj,status=200):
-        b=json.dumps(obj).encode();self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b)
+        # Serialize a stable snapshot while holding the room lock; write after release.
+        self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/':
-            b=Path(__file__).with_name('index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b)
-        else:self.send({},404)
+            self._write(Path(__file__).with_name('index.html').read_bytes(),200,'text/html; charset=utf-8')
+        else:self._write(b'{}',404,'application/json')
     def do_POST(self):
+        self._response=None
+        self._post()
+        if self._response is not None:self._write(*self._response)
+    def _post(self):
         try:
             d=json.loads(self.rfile.read(min(int(self.headers.get('Content-Length','0')),20000))); action=self.path.split('?')[0]
             if action=='/create':
@@ -237,7 +253,12 @@ class Handler(BaseHTTPRequestHandler):
                 if notice:result['notice']=notice
                 return self.send(result)
         except GenerationError as e:self.send({'error':str(e)},503)
-        except Exception:self.send({'error':'잘못된 요청입니다.'},400)
+        except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError,TimeoutError):
+            self.close_connection=True
+        except (ValueError,KeyError,TypeError,AssertionError):self.send({'error':'잘못된 요청입니다.'},400)
+        except Exception:
+            traceback.print_exc()
+            self.send({'error':'서버 내부 오류입니다. 다시 연결해 주세요.'},500)
 if __name__=='__main__':
     init_generator()
     ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT',8000))),Handler).serve_forever()
