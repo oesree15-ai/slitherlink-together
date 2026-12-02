@@ -79,19 +79,72 @@ def player_active(x,now):
     return x is not None and x['active'] and now-x['seen']<OFFLINE_AFTER
 
 def new_player(client,now):
-    return {'client':client,'token':secrets.token_hex(16),'seen':now,'active':True}
+    return {'client':client,'token':secrets.token_hex(16),'seen':now,'active':True,'undo':[],'redo':[],'requests':{}}
 
 def client_id(d):
     c=d.get('client')
     return c if isinstance(c,str) and 16<=len(c)<=128 else None
+
+# History is private to each player; logical revision IDs protect against
+# undoing another player's subsequent edits on the same edge or cell.
+HISTORY_LIMIT=150
+
+def history_state(room,idx,kind):
+    return (room['boards'][idx] if kind=='edge' else room['fills'][idx],room['revisions'][idx])
+
+def write_mark(room,idx,kind,key,value,revision):
+    marks,revs=history_state(room,idx,kind)
+    if value is None: marks.pop(key,None)
+    else: marks[key]=value
+    rk=(kind,key)
+    if revision: revs[rk]=revision
+    else: revs.pop(rk,None)
+
+def record(room,idx,player,edits,clear=False):
+    changes=[]
+    # Multiple writes to one location in a request collapse to its last value.
+    for (kind,key),value in edits.items():
+        marks,revs=history_state(room,idx,kind)
+        before=marks.get(key)
+        if before==value: continue
+        oldrev=revs.get((kind,key),0)
+        room['serial']+=1; newrev=room['serial']
+        changes.append((kind,key,before,oldrev,value,newrev))
+        write_mark(room,idx,kind,key,value,newrev)
+    if changes:
+        player['undo'].append({'changes':changes,'clear':clear})
+        del player['undo'][:-HISTORY_LIMIT]
+        player['redo'].clear()
+    if clear: room['epochs'][idx]+=1
+
+def replay_history(room,idx,player,undo):
+    source=player['undo' if undo else 'redo']; target=player['redo' if undo else 'undo']
+    skipped=0
+    while source:
+        item=source.pop(); applied=[]
+        for change in item['changes']:
+            kind,key,before,oldrev,after,newrev=change
+            _,revs=history_state(room,idx,kind)
+            expected=newrev if undo else oldrev
+            if revs.get((kind,key),0)!=expected:
+                skipped+=1; continue
+            write_mark(room,idx,kind,key,before if undo else after,oldrev if undo else newrev)
+            applied.append(change)
+        if applied:
+            target.append({'changes':applied,'clear':item['clear']})
+            del target[:-HISTORY_LIMIT]
+            if item['clear']: room['epochs'][idx]+=1
+            return '친구가 이후 수정한 표시는 유지했어요.' if skipped else ''
+    return '친구가 이후 수정한 표시는 유지했어요.' if skipped else ''
 
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
     return {'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
-            'board':room['boards'][idx],'epoch':room['epochs'][idx],'p':p,'count':count,
+            'board':room['boards'][idx],'fills':room['fills'][idx],'epoch':room['epochs'][idx],'p':p,'count':count,
             'start':room['start'],'winner':room['winner'],
+            'canUndo':bool(room['players'][p]['undo']),'canRedo':bool(room['players'][p]['redo']),
             'canPlay':bool(room['start'] and room['winner'] is None and (room['mode']=='coop' or count==2)),
             'elapsed':int(room.get('end',now)-room['start']) if room['start'] else 0,
             'opponent':sum(v[0]==1 for v in room['boards'][1-p].values()) if room['mode']=='race' else None}
@@ -113,7 +166,7 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     now=time.time();code=secrets.token_hex(3).upper();player=new_player(client_id(d),now)
                     while code in rooms: code=secrets.token_hex(3).upper()
-                    rooms[code]={'n':n,'mode':mode,'difficulty':difficulty,'clues':clues,'players':[player,None],'boards':[{},{}],'epochs':[0,0],'start':now if mode=='coop' else None,'winner':None}
+                    rooms[code]={'n':n,'mode':mode,'difficulty':difficulty,'clues':clues,'players':[player,None],'boards':[{},{}],'fills':[{},{}],'epochs':[0,0],'revisions':[{},{}],'serial':0,'start':now if mode=='coop' else None,'winner':None}
                 return self.send({'code':code,'token':player['token']})
             with lock:
                 now=time.time();code=d['code'].upper();room=rooms.get(code)
@@ -140,22 +193,45 @@ class Handler(BaseHTTPRequestHandler):
                         player['active']=False
                     else:room['players'][p]=None
                     return self.send({'ok':True})
-                if action not in ('/state','/move','/clear'):return self.send({},404)
+                if action not in ('/state','/move','/clear','/fill','/undo','/redo'):return self.send({},404)
                 player['seen']=now;player['active']=True
                 if room['mode']=='race' and not room['start'] and active_count(room,now)==2:room['start']=now
                 idx=0 if room['mode']=='coop' else p;board=room['boards'][idx]
                 can_play=room['start'] and room['winner'] is None and (room['mode']=='coop' or active_count(room,now)==2)
-                # Old queued edits cannot restore marks after someone clears the board.
-                if action in ('/move','/clear') and can_play and d.get('epoch')==room['epochs'][idx]:
-                    if action=='/clear':
-                        board.clear();room['epochs'][idx]+=1
+                notice=''
+                # A retried request must not replay an undo or duplicate history.
+                request_id=d.get('requestId')
+                mutating=action in ('/move','/clear','/fill','/undo','/redo')
+                if mutating and request_id is not None:
+                    assert isinstance(request_id,str) and len(request_id)<=100
+                    if request_id in player['requests']:
+                        return self.send(view(room,p,now))
+                if mutating and can_play and d.get('epoch')==room['epochs'][idx]:
+                    if action in ('/undo','/redo'):
+                        notice=replay_history(room,idx,player,action=='/undo')
+                    elif action=='/clear':
+                        edits={('edge',k):None for k in board}
+                        edits.update({('fill',k):None for k in room['fills'][idx]})
+                        record(room,idx,player,edits,clear=True)
+                    elif action=='/fill':
+                        cells=d['cells'];n=room['n'];assert isinstance(cells,list) and len(cells)<=n*n
+                        edits={}
+                        for cell in cells:
+                            r,c,value=cell
+                            assert type(r) is int and type(c) is int and type(value) is int and 0<=r<n and 0<=c<n and value in (0,1,2)
+                            edits['fill',f'{r},{c}']=value or None
+                        record(room,idx,player,edits)
                     else:
                         direction,r,c=d['edge'];n=room['n'];assert direction in ('h','v') and type(r) is int and type(c) is int and 0<=r<n+(direction=='h') and 0<=c<n+(direction=='v')
                         state=int(d['state']);assert state in (0,1,2);k=f'{direction},{r},{c}'
-                        if state:board[k]=[state,p]
-                        else:board.pop(k,None)
-                        if solved(board,room['clues']):room['winner']='coop' if room['mode']=='coop' else p;room['end']=now
-                return self.send(view(room,p,now))
+                        record(room,idx,player,{('edge',k):[state,p] if state else None})
+                    if request_id is not None:
+                        player['requests'][request_id]=True
+                        while len(player['requests'])>1024:player['requests'].pop(next(iter(player['requests'])))
+                    if action!='/fill' and solved(board,room['clues']):room['winner']='coop' if room['mode']=='coop' else p;room['end']=now
+                result=view(room,p,now)
+                if notice:result['notice']=notice
+                return self.send(result)
         except GenerationError as e:self.send({'error':str(e)},503)
         except Exception:self.send({'error':'잘못된 요청입니다.'},400)
 if __name__=='__main__':
