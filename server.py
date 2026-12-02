@@ -140,14 +140,15 @@ def replay_history(room,idx,player,undo):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],
+    return {'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],'epoch':room['epochs'][idx],'p':p,'count':count,
             'start':room['start'],'winner':room['winner'],
             'canUndo':bool(room['players'][p]['undo']),'canRedo':bool(room['players'][p]['redo']),
-            'canPlay':bool(room['start'] and room['winner'] is None and (room['mode']=='coop' or count==2)),
+            'canPlay':bool(room['start'] and room['winner'] is None and (room['mode']=='coop' or count==room['capacity'])),
             'elapsed':int(room.get('end',now)-room['start']) if room['start'] else 0,
-            'opponent':sum(v[0]==1 for v in room['boards'][1-p].values()) if room['mode']=='race' else None}
+            'participants':[{'p':i,'active':player_active(x,now),'joined':x is not None} for i,x in enumerate(room['players'])],
+            'opponents':[{'p':i,'lines':sum(v[0]==1 for v in room['boards'][i].values()),'active':player_active(x,now)} for i,x in enumerate(room['players']) if i!=p and x is not None] if room['mode']=='race' else []}
 
 class Handler(BaseHTTPRequestHandler):
     def send(self,obj,status=200):
@@ -161,12 +162,14 @@ class Handler(BaseHTTPRequestHandler):
             d=json.loads(self.rfile.read(min(int(self.headers.get('Content-Length','0')),20000))); action=self.path.split('?')[0]
             if action=='/create':
                 n=int(d['n']); mode=d['mode'];difficulty=d.get('difficulty','normal')
+                capacity=d.get('capacity',2)
+                assert type(capacity) is int and capacity in (2,3,4)
                 assert n in (15,20) and mode in ('coop','race') and difficulty in ('normal','hard')
                 clues=puzzle(n,difficulty)
                 with lock:
                     now=time.time();code=secrets.token_hex(3).upper();player=new_player(client_id(d),now)
                     while code in rooms: code=secrets.token_hex(3).upper()
-                    rooms[code]={'n':n,'mode':mode,'difficulty':difficulty,'clues':clues,'players':[player,None],'boards':[{},{}],'fills':[{},{}],'epochs':[0,0],'revisions':[{},{}],'serial':0,'start':now if mode=='coop' else None,'winner':None}
+                    rooms[code]={'n':n,'mode':mode,'difficulty':difficulty,'clues':clues,'capacity':capacity,'players':[player]+[None]*(capacity-1),'boards':[{} for _ in range(capacity)],'fills':[{} for _ in range(capacity)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now if mode=='coop' else None,'winner':None}
                 return self.send({'code':code,'token':player['token']})
             with lock:
                 now=time.time();code=d['code'].upper();room=rooms.get(code)
@@ -176,13 +179,14 @@ class Handler(BaseHTTPRequestHandler):
                     # Same browser resumes its original slot, even if the heartbeat expired.
                     p=next((i for i,x in enumerate(room['players']) if x and ((c and x['client']==c) or (tok and x['token']==tok))),None)
                     if p is None:
-                        p=next((i for i,x in enumerate(room['players']) if not player_active(x,now)),None)
+                        p=next((i for i,x in enumerate(room['players']) if x is None),None)
+                        if p is None:p=next((i for i,x in enumerate(room['players']) if not player_active(x,now)),None)
                         if p is None:return self.send({'error':'방이 가득 찼습니다. 기존 플레이어는 같은 브라우저로 접속하거나 연결 종료 후 60초 뒤 다시 시도하세요.'},409)
                         if room['mode']=='race' and room['start']:
                             return self.send({'error':'이미 시작한 경쟁전은 기존 참가자만 복귀할 수 있어요. 새 방을 만들어 주세요.'},409)
                         room['players'][p]=new_player(c,now)
                     player=room['players'][p];player['seen']=now;player['active']=True
-                    if room['mode']=='race' and not room['start'] and active_count(room,now)==2:room['start']=now
+                    if room['mode']=='race' and not room['start'] and active_count(room,now)==room['capacity']:room['start']=now
                     return self.send({'code':code,'token':player['token']})
                 p=next((i for i,x in enumerate(room['players']) if x and x['token']==d.get('token')),None)
                 if p is None:return self.send({'error':'접근 권한이 없습니다.'},403)
@@ -195,9 +199,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send({'ok':True})
                 if action not in ('/state','/move','/clear','/fill','/undo','/redo'):return self.send({},404)
                 player['seen']=now;player['active']=True
-                if room['mode']=='race' and not room['start'] and active_count(room,now)==2:room['start']=now
+                if room['mode']=='race' and not room['start'] and active_count(room,now)==room['capacity']:room['start']=now
                 idx=0 if room['mode']=='coop' else p;board=room['boards'][idx]
-                can_play=room['start'] and room['winner'] is None and (room['mode']=='coop' or active_count(room,now)==2)
+                can_play=room['start'] and room['winner'] is None and (room['mode']=='coop' or active_count(room,now)==room['capacity'])
                 notice=''
                 # A retried request must not replay an undo or duplicate history.
                 request_id=d.get('requestId')
