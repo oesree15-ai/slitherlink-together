@@ -140,15 +140,24 @@ def replay_history(room,idx,player,undo):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':17,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],'epoch':room['epochs'][idx],'p':p,'count':count,
-            'start':room['start'],'winner':room['winner'],
+            'start':room['start'],'winner':room['winner'],'round':room.get('round',1),
+            'rematchReady':sorted(room.get('ready',set())),'rematchGenerating':room.get('generating',False),
             'canUndo':bool(room['players'][p]['undo']),'canRedo':bool(room['players'][p]['redo']),
             'canPlay':bool(room['start'] and room['winner'] is None and (room['mode']=='coop' or count==room['capacity'])),
             'elapsed':int(room.get('end',now)-room['start']) if room['start'] else 0,
             'participants':[{'p':i,'active':player_active(x,now),'joined':x is not None} for i,x in enumerate(room['players'])],
             'opponents':[{'p':i,'lines':sum(v[0]==1 for v in room['boards'][i].values()),'active':player_active(x,now)} for i,x in enumerate(room['players']) if i!=p and x is not None] if room['mode']=='race' else []}
+
+def finish_if_solved(room,p,now):
+    if room['start'] and room['winner'] is None:
+        idx=0 if room['mode']=='coop' else p
+        if solved(room['boards'][idx],room['clues']):
+            room['winner']='coop' if room['mode']=='coop' else p
+            room['end']=now
+    return room['winner'] is not None
 
 class Handler(BaseHTTPRequestHandler):
     def _write(self,b,status,content_type):
@@ -166,21 +175,87 @@ class Handler(BaseHTTPRequestHandler):
         # Serialize a stable snapshot while holding the room lock; write after release.
         self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
-        if self.path.split('?')[0]=='/':
+        if self.path.split('?')[0]=='/version':
+            self._write(b'{"version":17}',200,'application/json')
+        elif self.path.split('?')[0]=='/':
             self._write(Path(__file__).with_name('index.html').read_bytes(),200,'text/html; charset=utf-8')
         else:self._write(b'{}',404,'application/json')
     def do_POST(self):
         self._response=None
         self._post()
         if self._response is not None:self._write(*self._response)
+    def restore(self,d):
+        b=d['backup'];n=b['n'];capacity=b['capacity'];difficulty=b['difficulty'];p=b['p'];clues=b['clues']
+        assert b['mode']=='coop' and type(n) is int and n in (15,20) and type(capacity) is int and capacity in (2,3,4)
+        assert type(p) is int and 0<=p<capacity and difficulty in ('normal','hard')
+        assert isinstance(clues,list) and len(clues)==n and all(isinstance(row,list) and len(row)==n and all(v is None or type(v) is int and 0<=v<=3 for v in row) for row in clues)
+        assert any(v is not None for row in clues for v in row)
+        board={};fills={}
+        assert isinstance(b['board'],dict) and len(b['board'])<=2*n*(n+1)
+        for k,v in b['board'].items():
+            dr,r,c=k.split(',');r=int(r);c=int(c)
+            assert dr in ('h','v') and 0<=r<n+(dr=='h') and 0<=c<n+(dr=='v') and k==f'{dr},{r},{c}'
+            assert isinstance(v,list) and len(v)==2 and type(v[0]) is int and v[0] in (1,2) and type(v[1]) is int and 0<=v[1]<capacity
+            board[k]=v
+        assert isinstance(b['fills'],dict) and len(b['fills'])<=n*n
+        for k,v in b['fills'].items():
+            r,c=map(int,k.split(','));assert 0<=r<n and 0<=c<n and k==f'{r},{c}' and type(v) is int and v in (1,2)
+            fills[k]=v
+        elapsed=b.get('elapsed',0);assert type(elapsed) is int and 0<=elapsed<=31536000
+        with lock:
+            now=time.time();code=secrets.token_hex(3).upper();player=new_player(client_id(d),now)
+            while code in rooms:code=secrets.token_hex(3).upper()
+            slots=[None]*capacity;slots[p]=player
+            room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None}
+            if solved(board,clues):room['winner']='coop';room['end']=now
+            rooms[code]=room
+            return self.send({'code':code,'token':player['token'],'version':17})
+    def rematch(self,d):
+        code=d['code'].upper()
+        with lock:
+            room=rooms.get(code)
+            if not room:return self.send({'error':'방을 찾을 수 없습니다.'},404)
+            p=next((i for i,x in enumerate(room['players']) if x and x['token']==d.get('token')),None)
+            if p is None:return self.send({'error':'접근 권한이 없습니다.'},403)
+            now=time.time();player=room['players'][p];player['seen']=now;player['active']=True
+            if d.get('round')!=room.get('round',1) or room['winner'] is None or room.get('generating'):
+                return self.send(view(room,p,now))
+            ready=room.setdefault('ready',set());ready.add(p)
+            active={i for i,x in enumerate(room['players']) if player_active(x,now)}
+            required=set(range(room['capacity'])) if room['mode']=='race' else active
+            if not required.issubset(ready & active):return self.send(view(room,p,now))
+            room['generating']=True;n=room['n'];difficulty=room['difficulty']
+        try:
+            clues=puzzle(n,difficulty)
+        except Exception:
+            with lock:
+                room['generating']=False
+            raise
+        with lock:
+            now=time.time();room['generating']=False;room['ready']=set();room['round']=room.get('round',1)+1
+            room['clues']=clues;room['boards']=[{} for _ in room['players']];room['fills']=[{} for _ in room['players']]
+            room['epochs']=[e+1 for e in room['epochs']];room['revisions']=[{} for _ in room['players']];room['serial']=0
+            for x in room['players']:
+                if x:x['undo'].clear();x['redo'].clear();x['requests'].clear()
+            room['winner']=None;room.pop('end',None)
+            # Race clues remain hidden if a player disconnected during generation.
+            room['start']=now if room['mode']=='coop' or active_count(room,now)==room['capacity'] else None
+            return self.send(view(room,p,now))
+
     def _post(self):
         try:
-            d=json.loads(self.rfile.read(min(int(self.headers.get('Content-Length','0')),20000))); action=self.path.split('?')[0]
+            length=int(self.headers.get('Content-Length','0'))
+            if not 0<length<=65536:return self.send({'error':'요청 크기가 올바르지 않습니다.'},400)
+            d=json.loads(self.rfile.read(length)); action=self.path.split('?')[0]
+            if action=='/rematch':return self.rematch(d)
+            if action=='/restore':
+                return self.restore(d)
             if action=='/create':
                 n=int(d['n']); mode=d['mode'];difficulty=d.get('difficulty','normal')
                 capacity=d.get('capacity',2)
                 assert type(capacity) is int and capacity in (2,3,4)
-                assert n in (15,20) and mode in ('coop','race') and difficulty in ('normal','hard')
+                assert mode in ('coop','race') and difficulty in ('normal','hard')
+                assert n in (15,20) or (n==10 and mode=='race' and difficulty=='normal')
                 clues=puzzle(n,difficulty)
                 with lock:
                     now=time.time();code=secrets.token_hex(3).upper();player=new_player(client_id(d),now)
@@ -201,6 +276,7 @@ class Handler(BaseHTTPRequestHandler):
                         if room['mode']=='race' and room['start']:
                             return self.send({'error':'이미 시작한 경쟁전은 기존 참가자만 복귀할 수 있어요. 새 방을 만들어 주세요.'},409)
                         room['players'][p]=new_player(c,now)
+                        room.get('ready',set()).discard(p)
                     player=room['players'][p];player['seen']=now;player['active']=True
                     if room['mode']=='race' and not room['start'] and active_count(room,now)==room['capacity']:room['start']=now
                     return self.send({'code':code,'token':player['token']})
@@ -208,12 +284,13 @@ class Handler(BaseHTTPRequestHandler):
                 if p is None:return self.send({'error':'접근 권한이 없습니다.'},403)
                 player=room['players'][p]
                 if action=='/leave':
+                    room.get('ready',set()).discard(p)
                     # A race participant may still rejoin the same round with their browser ID.
                     if room['mode']=='race' and room['start']:
                         player['active']=False
                     else:room['players'][p]=None
                     return self.send({'ok':True})
-                if action not in ('/state','/move','/clear','/fill','/undo','/redo'):return self.send({},404)
+                if action not in ('/state','/move','/clear','/fill','/undo','/redo','/check'):return self.send({},404)
                 player['seen']=now;player['active']=True
                 if room['mode']=='race' and not room['start'] and active_count(room,now)==room['capacity']:room['start']=now
                 idx=0 if room['mode']=='coop' else p;board=room['boards'][idx]
@@ -248,7 +325,11 @@ class Handler(BaseHTTPRequestHandler):
                     if request_id is not None:
                         player['requests'][request_id]=True
                         while len(player['requests'])>1024:player['requests'].pop(next(iter(player['requests'])))
-                    if action!='/fill' and solved(board,room['clues']):room['winner']='coop' if room['mode']=='coop' else p;room['end']=now
+                    if action!='/fill':finish_if_solved(room,p,now)
+                if action in ('/state','/check'):
+                    finish_if_solved(room,p,now)
+                    if action=='/check' and room['winner'] is None:
+                        notice='아직 정답이 아닙니다. 모든 숫자와 하나의 닫힌 고리를 확인해 주세요.'
                 result=view(room,p,now)
                 if notice:result['notice']=notice
                 return self.send(result)
