@@ -151,11 +151,13 @@ def replay_history(room,idx,player,undo):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'version':21,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':23,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],
             'owners':{kind:{k:a for (t,k),a in owners(room,idx).items() if t==kind} for kind in ('edge','fill')},'myOwner':author(room['players'][p]),'epoch':room['epochs'][idx],'p':p,'count':count,
             'start':room['start'],'winner':room['winner'],'round':room.get('round',1),
+            'emergency':dict(room['emergency']) if room.get('emergency',{}).get('until',0)>now else None,
+            'emergencyCooldown':max(0,room.get('emergency',{}).get('at',0)+12-now),
             'rematchReady':sorted(room.get('ready',set())),'rematchGenerating':room.get('generating',False),
             'canUndo':bool(room['players'][p]['undo']),'canRedo':bool(room['players'][p]['redo']),
             'canPlay':bool(room['start'] and room['winner'] is None and (room['mode']=='coop' or count==room['capacity'])),
@@ -188,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
         self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/version':
-            self._write(b'{"version":21}',200,'application/json')
+            self._write(b'{"version":23}',200,'application/json')
         elif self.path.split('?')[0]=='/':
             self._write(Path(__file__).with_name('index.html').read_bytes(),200,'text/html; charset=utf-8')
         else:self._write(b'{}',404,'application/json')
@@ -198,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
         if self._response is not None:self._write(*self._response)
     def restore(self,d):
         b=d['backup'];n=b['n'];capacity=b['capacity'];difficulty=b['difficulty'];p=b['p'];clues=b['clues']
-        assert b['mode']=='coop' and type(n) is int and n in (15,20) and type(capacity) is int and capacity in (2,3,4,5,6,7)
+        assert b['mode']=='coop' and type(n) is int and n in (15,20,25,30) and type(capacity) is int and capacity in (2,3,4,5,6,7)
         assert type(p) is int and 0<=p<capacity and difficulty in ('normal','hard')
         assert isinstance(clues,list) and len(clues)==n and all(isinstance(row,list) and len(row)==n and all(v is None or type(v) is int and 0<=v<=3 for v in row) for row in clues)
         assert any(v is not None for row in clues for v in row)
@@ -230,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
             room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'owners':[restored_owners]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None}
             if solved(board,clues):room['winner']='coop';room['end']=now
             rooms[code]=room
-            return self.send({'code':code,'token':player['token'],'version':21})
+            return self.send({'code':code,'token':player['token'],'version':23})
     def rematch(self,d):
         code=d['code'].upper()
         with lock:
@@ -258,7 +260,7 @@ class Handler(BaseHTTPRequestHandler):
             room['epochs']=[e+1 for e in room['epochs']];room['revisions']=[{} for _ in room['players']];room['serial']=0
             for x in room['players']:
                 if x:x['undo'].clear();x['redo'].clear();x['requests'].clear()
-            room['winner']=None;room.pop('end',None)
+            room['winner']=None;room.pop('end',None);room.pop('emergency',None)
             # Race clues remain hidden if a player disconnected during generation.
             room['start']=now if room['mode']=='coop' or active_count(room,now)==room['capacity'] else None
             return self.send(view(room,p,now))
@@ -276,7 +278,7 @@ class Handler(BaseHTTPRequestHandler):
                 capacity=d.get('capacity',2)
                 assert type(capacity) is int and capacity in (2,3,4,5,6,7)
                 assert mode in ('coop','race') and difficulty in ('normal','hard')
-                assert n in (15,20) or (n==10 and mode=='race' and difficulty=='normal')
+                assert n in (15,20,25,30) or (n==10 and mode=='race' and difficulty=='normal')
                 clues=puzzle(n,difficulty)
                 with lock:
                     now=time.time();code=secrets.token_hex(3).upper();player=new_player(client_id(d),now)
@@ -311,9 +313,13 @@ class Handler(BaseHTTPRequestHandler):
                         player['active']=False
                     else:room['players'][p]=None
                     return self.send({'ok':True})
-                if action not in ('/state','/move','/clear','/clearMine','/fill','/undo','/redo','/check'):return self.send({},404)
+                if action not in ('/state','/move','/clear','/clearMine','/fill','/undo','/redo','/check','/emergency'):return self.send({},404)
                 player['seen']=now;player['active']=True
                 if room['mode']=='race' and not room['start'] and active_count(room,now)==room['capacity']:room['start']=now
+                if action=='/emergency':
+                    if now-room.get('emergency',{}).get('at',0)>=12:
+                        room['emergency']={'id':secrets.token_hex(8),'p':p,'at':now,'until':now+5}
+                    return self.send(view(room,p,now))
                 idx=0 if room['mode']=='coop' else p;board=room['boards'][idx]
                 can_play=room['start'] and room['winner'] is None and (room['mode']=='coop' or active_count(room,now)==room['capacity'])
                 notice=''
