@@ -1,4 +1,4 @@
-import json, secrets, time, threading, os, subprocess, tempfile, shutil, traceback
+import json, secrets, hashlib, time, threading, os, subprocess, tempfile, shutil, traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 rooms={}; lock=threading.Lock()
@@ -92,11 +92,20 @@ HISTORY_LIMIT=150
 def history_state(room,idx,kind):
     return (room['boards'][idx] if kind=='edge' else room['fills'][idx],room['revisions'][idx])
 
-def write_mark(room,idx,kind,key,value,revision):
+def author(player):
+    # Stable across reconnects and browser backup restore; never expose authentication tokens.
+    return hashlib.sha256(('loop-author:'+ (player['client'] or player['token'])).encode()).hexdigest()[:32]
+
+def owners(room,idx):
+    return room.setdefault('owners',[{} for _ in room['boards']])[idx]
+
+def write_mark(room,idx,kind,key,value,revision,owner=None):
     marks,revs=history_state(room,idx,kind)
     if value is None: marks.pop(key,None)
     else: marks[key]=value
     rk=(kind,key)
+    if value is not None and owner is not None: owners(room,idx)[rk]=owner
+    else: owners(room,idx).pop(rk,None)
     if revision: revs[rk]=revision
     else: revs.pop(rk,None)
 
@@ -109,8 +118,10 @@ def record(room,idx,player,edits,clear=False):
         if before==value: continue
         oldrev=revs.get((kind,key),0)
         room['serial']+=1; newrev=room['serial']
-        changes.append((kind,key,before,oldrev,value,newrev))
-        write_mark(room,idx,kind,key,value,newrev)
+        before_owner=owners(room,idx).get((kind,key))
+        after_owner=author(player) if value is not None else None
+        changes.append((kind,key,before,oldrev,value,newrev,before_owner,after_owner))
+        write_mark(room,idx,kind,key,value,newrev,after_owner)
     if changes:
         player['undo'].append({'changes':changes,'clear':clear})
         del player['undo'][:-HISTORY_LIMIT]
@@ -123,12 +134,12 @@ def replay_history(room,idx,player,undo):
     while source:
         item=source.pop(); applied=[]
         for change in item['changes']:
-            kind,key,before,oldrev,after,newrev=change
+            kind,key,before,oldrev,after,newrev,before_owner,after_owner=change
             _,revs=history_state(room,idx,kind)
             expected=newrev if undo else oldrev
             if revs.get((kind,key),0)!=expected:
                 skipped+=1; continue
-            write_mark(room,idx,kind,key,before if undo else after,oldrev if undo else newrev)
+            write_mark(room,idx,kind,key,before if undo else after,oldrev if undo else newrev,before_owner if undo else after_owner)
             applied.append(change)
         if applied:
             target.append({'changes':applied,'clear':item['clear']})
@@ -140,9 +151,10 @@ def replay_history(room,idx,player,undo):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'version':19,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':21,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
-            'board':room['boards'][idx],'fills':room['fills'][idx],'epoch':room['epochs'][idx],'p':p,'count':count,
+            'board':room['boards'][idx],'fills':room['fills'][idx],
+            'owners':{kind:{k:a for (t,k),a in owners(room,idx).items() if t==kind} for kind in ('edge','fill')},'myOwner':author(room['players'][p]),'epoch':room['epochs'][idx],'p':p,'count':count,
             'start':room['start'],'winner':room['winner'],'round':room.get('round',1),
             'rematchReady':sorted(room.get('ready',set())),'rematchGenerating':room.get('generating',False),
             'canUndo':bool(room['players'][p]['undo']),'canRedo':bool(room['players'][p]['redo']),
@@ -176,7 +188,7 @@ class Handler(BaseHTTPRequestHandler):
         self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/version':
-            self._write(b'{"version":19}',200,'application/json')
+            self._write(b'{"version":21}',200,'application/json')
         elif self.path.split('?')[0]=='/':
             self._write(Path(__file__).with_name('index.html').read_bytes(),200,'text/html; charset=utf-8')
         else:self._write(b'{}',404,'application/json')
@@ -186,7 +198,7 @@ class Handler(BaseHTTPRequestHandler):
         if self._response is not None:self._write(*self._response)
     def restore(self,d):
         b=d['backup'];n=b['n'];capacity=b['capacity'];difficulty=b['difficulty'];p=b['p'];clues=b['clues']
-        assert b['mode']=='coop' and type(n) is int and n in (15,20) and type(capacity) is int and capacity in (2,3,4)
+        assert b['mode']=='coop' and type(n) is int and n in (15,20) and type(capacity) is int and capacity in (2,3,4,5,6,7)
         assert type(p) is int and 0<=p<capacity and difficulty in ('normal','hard')
         assert isinstance(clues,list) and len(clues)==n and all(isinstance(row,list) and len(row)==n and all(v is None or type(v) is int and 0<=v<=3 for v in row) for row in clues)
         assert any(v is not None for row in clues for v in row)
@@ -201,15 +213,24 @@ class Handler(BaseHTTPRequestHandler):
         for k,v in b['fills'].items():
             r,c=map(int,k.split(','));assert 0<=r<n and 0<=c<n and k==f'{r},{c}' and type(v) is int and v in (1,2)
             fills[k]=v
+        restored_owners={}
+        raw_owners=b.get('owners',{})
+        if isinstance(raw_owners,dict):
+            for kind,marks in [('edge',board),('fill',fills)]:
+                entries=raw_owners.get(kind,{})
+                if not isinstance(entries,dict):continue
+                for k,a in entries.items():
+                    if k in marks and isinstance(a,str) and len(a)==32 and all(c in '0123456789abcdef' for c in a):
+                        restored_owners[kind,k]=a
         elapsed=b.get('elapsed',0);assert type(elapsed) is int and 0<=elapsed<=31536000
         with lock:
             now=time.time();code=secrets.token_hex(3).upper();player=new_player(client_id(d),now)
             while code in rooms:code=secrets.token_hex(3).upper()
             slots=[None]*capacity;slots[p]=player
-            room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None}
+            room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'owners':[restored_owners]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None}
             if solved(board,clues):room['winner']='coop';room['end']=now
             rooms[code]=room
-            return self.send({'code':code,'token':player['token'],'version':19})
+            return self.send({'code':code,'token':player['token'],'version':21})
     def rematch(self,d):
         code=d['code'].upper()
         with lock:
@@ -233,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
             raise
         with lock:
             now=time.time();room['generating']=False;room['ready']=set();room['round']=room.get('round',1)+1
-            room['clues']=clues;room['boards']=[{} for _ in room['players']];room['fills']=[{} for _ in room['players']]
+            room['clues']=clues;room['boards']=[{} for _ in room['players']];room['fills']=[{} for _ in room['players']];room['owners']=[{} for _ in room['players']]
             room['epochs']=[e+1 for e in room['epochs']];room['revisions']=[{} for _ in room['players']];room['serial']=0
             for x in room['players']:
                 if x:x['undo'].clear();x['redo'].clear();x['requests'].clear()
@@ -245,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
     def _post(self):
         try:
             length=int(self.headers.get('Content-Length','0'))
-            if not 0<length<=65536:return self.send({'error':'요청 크기가 올바르지 않습니다.'},400)
+            if not 0<length<=(262144 if self.path.split('?')[0]=='/restore' else 65536):return self.send({'error':'요청 크기가 올바르지 않습니다.'},400)
             d=json.loads(self.rfile.read(length)); action=self.path.split('?')[0]
             if action=='/rematch':return self.rematch(d)
             if action=='/restore':
@@ -253,7 +274,7 @@ class Handler(BaseHTTPRequestHandler):
             if action=='/create':
                 n=int(d['n']); mode=d['mode'];difficulty=d.get('difficulty','normal')
                 capacity=d.get('capacity',2)
-                assert type(capacity) is int and capacity in (2,3,4)
+                assert type(capacity) is int and capacity in (2,3,4,5,6,7)
                 assert mode in ('coop','race') and difficulty in ('normal','hard')
                 assert n in (15,20) or (n==10 and mode=='race' and difficulty=='normal')
                 clues=puzzle(n,difficulty)
@@ -290,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
                         player['active']=False
                     else:room['players'][p]=None
                     return self.send({'ok':True})
-                if action not in ('/state','/move','/clear','/fill','/undo','/redo','/check'):return self.send({},404)
+                if action not in ('/state','/move','/clear','/clearMine','/fill','/undo','/redo','/check'):return self.send({},404)
                 player['seen']=now;player['active']=True
                 if room['mode']=='race' and not room['start'] and active_count(room,now)==room['capacity']:room['start']=now
                 idx=0 if room['mode']=='coop' else p;board=room['boards'][idx]
@@ -298,7 +319,7 @@ class Handler(BaseHTTPRequestHandler):
                 notice=''
                 # A retried request must not replay an undo or duplicate history.
                 request_id=d.get('requestId')
-                mutating=action in ('/move','/clear','/fill','/undo','/redo')
+                mutating=action in ('/move','/clear','/clearMine','/fill','/undo','/redo')
                 if mutating and request_id is not None:
                     assert isinstance(request_id,str) and len(request_id)<=100
                     if request_id in player['requests']:
@@ -310,6 +331,16 @@ class Handler(BaseHTTPRequestHandler):
                         edits={('edge',k):None for k in board}
                         edits.update({('fill',k):None for k in room['fills'][idx]})
                         record(room,idx,player,edits,clear=True)
+                    elif action=='/clearMine':
+                        # Delete only marks whose last writer is this player. Slot reuse
+                        # does not transfer ownership. The entire batch is undoable.
+                        if room['mode']=='race':
+                            edits={('edge',k):None for k in board}
+                            edits.update({('fill',k):None for k in room['fills'][idx]})
+                        else:
+                            edits={(kind,k):None for (kind,k),a in owners(room,idx).items() if a==author(player)}
+                        record(room,idx,player,edits)
+                        if not edits: notice='내가 표시한 내용이 없어요.'
                     elif action=='/fill':
                         cells=d['cells'];n=room['n'];assert isinstance(cells,list) and len(cells)<=n*n
                         edits={}
