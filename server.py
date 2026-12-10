@@ -148,10 +148,27 @@ def replay_history(room,idx,player,undo):
             return '친구가 이후 수정한 표시는 유지했어요.' if skipped else ''
     return '친구가 이후 수정한 표시는 유지했어요.' if skipped else ''
 
+def contribution(room):
+    if room['mode'] != 'coop': return None
+    rows=[{'p':i,'lines':0,'crosses':0} for i in range(room['capacity'])]
+    former={'lines':0,'crosses':0}
+    by_author={author(x):rows[i] for i,x in enumerate(room['players']) if x is not None}
+    mark_owners=owners(room,0)
+    total=0
+    for key,value in room['boards'][0].items():
+        if value[0] not in (1,2): continue
+        row=by_author.get(mark_owners.get(('edge',key)),former)
+        row['lines' if value[0]==1 else 'crosses']+=1
+        total+=1
+    for row in rows+[former]:
+        row['total']=row['lines']+row['crosses']
+        row['percent']=round(row['total']*100/total,1) if total else 0
+    return {'total':total,'players':rows,'former':former}
+
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'version':24,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':26,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],
             'owners':{kind:{k:a for (t,k),a in owners(room,idx).items() if t==kind} for kind in ('edge','fill')},'myOwner':author(room['players'][p]),'epoch':room['epochs'][idx],'p':p,'count':count,
@@ -162,6 +179,7 @@ def view(room,p,now):
             'canUndo':bool(room['players'][p]['undo']),'canRedo':bool(room['players'][p]['redo']),
             'canPlay':bool(room['start'] and room['winner'] is None and (room['mode']=='coop' or count==room['capacity'])),
             'elapsed':int(room.get('end',now)-room['start']) if room['start'] else 0,
+            'contribution':contribution(room),
             'participants':[{'p':i,'active':player_active(x,now),'joined':x is not None} for i,x in enumerate(room['players'])],
             'opponents':[{'p':i,'lines':sum(v[0]==1 for v in room['boards'][i].values()),'active':player_active(x,now)} for i,x in enumerate(room['players']) if i!=p and x is not None] if room['mode']=='race' else []}
 
@@ -190,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
         self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/version':
-            self._write(b'{"version":24}',200,'application/json')
+            self._write(b'{"version":26}',200,'application/json')
         elif self.path.split('?')[0]=='/':
             self._write(Path(__file__).with_name('index.html').read_bytes(),200,'text/html; charset=utf-8')
         else:self._write(b'{}',404,'application/json')
@@ -200,8 +218,8 @@ class Handler(BaseHTTPRequestHandler):
         if self._response is not None:self._write(*self._response)
     def restore(self,d):
         b=d['backup'];n=b['n'];capacity=b['capacity'];difficulty=b['difficulty'];p=b['p'];clues=b['clues']
-        assert b['mode']=='coop' and type(n) is int and n in (15,20,25,30,50) and type(capacity) is int and capacity in (2,3,4,5,6,7)
-        assert type(p) is int and 0<=p<capacity and difficulty in ('normal','hard') and (n!=50 or difficulty=='normal')
+        assert b['mode']=='coop' and type(n) is int and n in (15,20,25,30) and type(capacity) is int and capacity in (2,3,4,5,6,7)
+        assert type(p) is int and 0<=p<capacity and difficulty in ('normal','hard')
         assert isinstance(clues,list) and len(clues)==n and all(isinstance(row,list) and len(row)==n and all(v is None or type(v) is int and 0<=v<=3 for v in row) for row in clues)
         assert any(v is not None for row in clues for v in row)
         board={};fills={}
@@ -232,7 +250,7 @@ class Handler(BaseHTTPRequestHandler):
             room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'owners':[restored_owners]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None}
             if solved(board,clues):room['winner']='coop';room['end']=now
             rooms[code]=room
-            return self.send({'code':code,'token':player['token'],'version':24})
+            return self.send({'code':code,'token':player['token'],'version':26})
     def rematch(self,d):
         code=d['code'].upper()
         with lock:
@@ -278,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
                 capacity=d.get('capacity',2)
                 assert type(capacity) is int and capacity in (2,3,4,5,6,7)
                 assert mode in ('coop','race') and difficulty in ('normal','hard')
-                assert n in (15,20,25,30) or (n==50 and difficulty=='normal') or (n==10 and mode=='race' and difficulty=='normal')
+                assert n in (15,20,25,30) or (n==10 and mode=='race' and difficulty=='normal')
                 clues=puzzle(n,difficulty)
                 with lock:
                     now=time.time();code=secrets.token_hex(3).upper();player=new_player(client_id(d),now)
