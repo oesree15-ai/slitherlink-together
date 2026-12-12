@@ -168,7 +168,7 @@ def contribution(room):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'version':26,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':27,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],
             'owners':{kind:{k:a for (t,k),a in owners(room,idx).items() if t==kind} for kind in ('edge','fill')},'myOwner':author(room['players'][p]),'epoch':room['epochs'][idx],'p':p,'count':count,
@@ -179,7 +179,7 @@ def view(room,p,now):
             'canUndo':bool(room['players'][p]['undo']),'canRedo':bool(room['players'][p]['redo']),
             'canPlay':bool(room['start'] and room['winner'] is None and (room['mode']=='coop' or count==room['capacity'])),
             'elapsed':int(room.get('end',now)-room['start']) if room['start'] else 0,
-            'contribution':contribution(room),
+            'contribution':contribution(room),'chat':room.get('chat',[]),
             'participants':[{'p':i,'active':player_active(x,now),'joined':x is not None} for i,x in enumerate(room['players'])],
             'opponents':[{'p':i,'lines':sum(v[0]==1 for v in room['boards'][i].values()),'active':player_active(x,now)} for i,x in enumerate(room['players']) if i!=p and x is not None] if room['mode']=='race' else []}
 
@@ -208,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
         self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/version':
-            self._write(b'{"version":26}',200,'application/json')
+            self._write(b'{"version":27}',200,'application/json')
         elif self.path.split('?')[0]=='/':
             self._write(Path(__file__).with_name('index.html').read_bytes(),200,'text/html; charset=utf-8')
         else:self._write(b'{}',404,'application/json')
@@ -227,7 +227,8 @@ class Handler(BaseHTTPRequestHandler):
         for k,v in b['board'].items():
             dr,r,c=k.split(',');r=int(r);c=int(c)
             assert dr in ('h','v') and 0<=r<n+(dr=='h') and 0<=c<n+(dr=='v') and k==f'{dr},{r},{c}'
-            assert isinstance(v,list) and len(v)==2 and type(v[0]) is int and v[0] in (1,2) and type(v[1]) is int and 0<=v[1]<capacity
+            assert isinstance(v,list) and len(v) in (2,3) and type(v[0]) is int and v[0] in (1,2) and type(v[1]) is int and 0<=v[1]<capacity
+            assert len(v)==2 or (v[0]==1 and v[2] is True)
             board[k]=v
         assert isinstance(b['fills'],dict) and len(b['fills'])<=n*n
         for k,v in b['fills'].items():
@@ -250,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
             room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'owners':[restored_owners]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None}
             if solved(board,clues):room['winner']='coop';room['end']=now
             rooms[code]=room
-            return self.send({'code':code,'token':player['token'],'version':26})
+            return self.send({'code':code,'token':player['token'],'version':27})
     def rematch(self,d):
         code=d['code'].upper()
         with lock:
@@ -331,9 +332,21 @@ class Handler(BaseHTTPRequestHandler):
                         player['active']=False
                     else:room['players'][p]=None
                     return self.send({'ok':True})
-                if action not in ('/state','/move','/clear','/clearMine','/fill','/undo','/redo','/check','/emergency'):return self.send({},404)
+                if action not in ('/state','/move','/clear','/clearMine','/fill','/undo','/redo','/check','/emergency','/chat'):return self.send({},404)
                 player['seen']=now;player['active']=True
                 if room['mode']=='race' and not room['start'] and active_count(room,now)==room['capacity']:room['start']=now
+                if action=='/chat':
+                    message=d.get('message');mid=d.get('messageId')
+                    assert isinstance(message,str) and isinstance(mid,str) and 1<=len(mid)<=100
+                    message=message.strip();assert 1<=len(message)<=200
+                    messages=room.setdefault('chat',[])
+                    if any(m['id']==mid and m['p']==p for m in messages):return self.send({'ok':True})
+                    if now-player.get('last_chat',0)<0.8:return self.send({'error':'메시지는 잠시 후 다시 보내 주세요.'},429)
+                    player['last_chat']=now
+                    room['chatSerial']=room.get('chatSerial',0)+1
+                    messages.append({'id':mid,'seq':room['chatSerial'],'p':p,'text':message,'at':int(now)})
+                    del messages[:-40]
+                    return self.send({'ok':True})
                 if action=='/emergency':
                     if now-room.get('emergency',{}).get('at',0)>=12:
                         room['emergency']={'id':secrets.token_hex(8),'p':p,'at':now,'until':now+5}
@@ -376,7 +389,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         direction,r,c=d['edge'];n=room['n'];assert direction in ('h','v') and type(r) is int and type(c) is int and 0<=r<n+(direction=='h') and 0<=c<n+(direction=='v')
                         state=int(d['state']);assert state in (0,1,2);k=f'{direction},{r},{c}'
-                        record(room,idx,player,{('edge',k):[state,p] if state else None})
+                        shared=d.get('shared',False) is True and room['mode']=='coop' and state==1
+                        record(room,idx,player,{('edge',k):([state,p,True] if shared else [state,p]) if state else None})
                     if request_id is not None:
                         player['requests'][request_id]=True
                         while len(player['requests'])>1024:player['requests'].pop(next(iter(player['requests'])))
