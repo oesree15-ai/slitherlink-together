@@ -168,7 +168,7 @@ def contribution(room):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'version':27,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':28,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],
             'owners':{kind:{k:a for (t,k),a in owners(room,idx).items() if t==kind} for kind in ('edge','fill')},'myOwner':author(room['players'][p]),'epoch':room['epochs'][idx],'p':p,'count':count,
@@ -208,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
         self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/version':
-            self._write(b'{"version":27}',200,'application/json')
+            self._write(b'{"version":28}',200,'application/json')
         elif self.path.split('?')[0]=='/':
             self._write(Path(__file__).with_name('index.html').read_bytes(),200,'text/html; charset=utf-8')
         else:self._write(b'{}',404,'application/json')
@@ -228,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
             dr,r,c=k.split(',');r=int(r);c=int(c)
             assert dr in ('h','v') and 0<=r<n+(dr=='h') and 0<=c<n+(dr=='v') and k==f'{dr},{r},{c}'
             assert isinstance(v,list) and len(v) in (2,3) and type(v[0]) is int and v[0] in (1,2) and type(v[1]) is int and 0<=v[1]<capacity
-            assert len(v)==2 or (v[0]==1 and v[2] is True)
+            assert len(v)==2 or v[2] is True
             board[k]=v
         assert isinstance(b['fills'],dict) and len(b['fills'])<=n*n
         for k,v in b['fills'].items():
@@ -251,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
             room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'owners':[restored_owners]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None}
             if solved(board,clues):room['winner']='coop';room['end']=now
             rooms[code]=room
-            return self.send({'code':code,'token':player['token'],'version':27})
+            return self.send({'code':code,'token':player['token'],'version':28})
     def rematch(self,d):
         code=d['code'].upper()
         with lock:
@@ -389,7 +389,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         direction,r,c=d['edge'];n=room['n'];assert direction in ('h','v') and type(r) is int and type(c) is int and 0<=r<n+(direction=='h') and 0<=c<n+(direction=='v')
                         state=int(d['state']);assert state in (0,1,2);k=f'{direction},{r},{c}'
-                        shared=d.get('shared',False) is True and room['mode']=='coop' and state==1
+                        shared=d.get('shared',False) is True and room['mode']=='coop' and state in (1,2)
                         record(room,idx,player,{('edge',k):([state,p,True] if shared else [state,p]) if state else None})
                     if request_id is not None:
                         player['requests'][request_id]=True
