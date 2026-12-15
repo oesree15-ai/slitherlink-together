@@ -88,6 +88,8 @@ def client_id(d):
 # History is private to each player; logical revision IDs protect against
 # undoing another player's subsequent edits on the same edge or cell.
 HISTORY_LIMIT=150
+# Fill codes: 1/2 legacy colors, 3 translucent red, 4..19 emoji stamps.
+FILL_MAX=19
 
 def history_state(room,idx,kind):
     return (room['boards'][idx] if kind=='edge' else room['fills'][idx],room['revisions'][idx])
@@ -168,7 +170,7 @@ def contribution(room):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'version':28,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':29,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],
             'owners':{kind:{k:a for (t,k),a in owners(room,idx).items() if t==kind} for kind in ('edge','fill')},'myOwner':author(room['players'][p]),'epoch':room['epochs'][idx],'p':p,'count':count,
@@ -179,7 +181,7 @@ def view(room,p,now):
             'canUndo':bool(room['players'][p]['undo']),'canRedo':bool(room['players'][p]['redo']),
             'canPlay':bool(room['start'] and room['winner'] is None and (room['mode']=='coop' or count==room['capacity'])),
             'elapsed':int(room.get('end',now)-room['start']) if room['start'] else 0,
-            'contribution':contribution(room),'chat':room.get('chat',[]),
+            'contribution':contribution(room),
             'participants':[{'p':i,'active':player_active(x,now),'joined':x is not None} for i,x in enumerate(room['players'])],
             'opponents':[{'p':i,'lines':sum(v[0]==1 for v in room['boards'][i].values()),'active':player_active(x,now)} for i,x in enumerate(room['players']) if i!=p and x is not None] if room['mode']=='race' else []}
 
@@ -208,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
         self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/version':
-            self._write(b'{"version":28}',200,'application/json')
+            self._write(b'{"version":29}',200,'application/json')
         elif self.path.split('?')[0]=='/':
             self._write(Path(__file__).with_name('index.html').read_bytes(),200,'text/html; charset=utf-8')
         else:self._write(b'{}',404,'application/json')
@@ -232,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
             board[k]=v
         assert isinstance(b['fills'],dict) and len(b['fills'])<=n*n
         for k,v in b['fills'].items():
-            r,c=map(int,k.split(','));assert 0<=r<n and 0<=c<n and k==f'{r},{c}' and type(v) is int and v in (1,2)
+            r,c=map(int,k.split(','));assert 0<=r<n and 0<=c<n and k==f'{r},{c}' and type(v) is int and 1<=v<=FILL_MAX
             fills[k]=v
         restored_owners={}
         raw_owners=b.get('owners',{})
@@ -251,7 +253,7 @@ class Handler(BaseHTTPRequestHandler):
             room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'owners':[restored_owners]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None}
             if solved(board,clues):room['winner']='coop';room['end']=now
             rooms[code]=room
-            return self.send({'code':code,'token':player['token'],'version':28})
+            return self.send({'code':code,'token':player['token'],'version':29})
     def rematch(self,d):
         code=d['code'].upper()
         with lock:
@@ -332,21 +334,9 @@ class Handler(BaseHTTPRequestHandler):
                         player['active']=False
                     else:room['players'][p]=None
                     return self.send({'ok':True})
-                if action not in ('/state','/move','/clear','/clearMine','/fill','/undo','/redo','/check','/emergency','/chat'):return self.send({},404)
+                if action not in ('/state','/move','/clear','/clearMine','/fill','/undo','/redo','/check','/emergency','/clearMyShared'):return self.send({},404)
                 player['seen']=now;player['active']=True
                 if room['mode']=='race' and not room['start'] and active_count(room,now)==room['capacity']:room['start']=now
-                if action=='/chat':
-                    message=d.get('message');mid=d.get('messageId')
-                    assert isinstance(message,str) and isinstance(mid,str) and 1<=len(mid)<=100
-                    message=message.strip();assert 1<=len(message)<=200
-                    messages=room.setdefault('chat',[])
-                    if any(m['id']==mid and m['p']==p for m in messages):return self.send({'ok':True})
-                    if now-player.get('last_chat',0)<0.8:return self.send({'error':'메시지는 잠시 후 다시 보내 주세요.'},429)
-                    player['last_chat']=now
-                    room['chatSerial']=room.get('chatSerial',0)+1
-                    messages.append({'id':mid,'seq':room['chatSerial'],'p':p,'text':message,'at':int(now)})
-                    del messages[:-40]
-                    return self.send({'ok':True})
                 if action=='/emergency':
                     if now-room.get('emergency',{}).get('at',0)>=12:
                         room['emergency']={'id':secrets.token_hex(8),'p':p,'at':now,'until':now+5}
@@ -356,7 +346,7 @@ class Handler(BaseHTTPRequestHandler):
                 notice=''
                 # A retried request must not replay an undo or duplicate history.
                 request_id=d.get('requestId')
-                mutating=action in ('/move','/clear','/clearMine','/fill','/undo','/redo')
+                mutating=action in ('/move','/clear','/clearMine','/clearMyShared','/fill','/undo','/redo')
                 if mutating and request_id is not None:
                     assert isinstance(request_id,str) and len(request_id)<=100
                     if request_id in player['requests']:
@@ -378,12 +368,18 @@ class Handler(BaseHTTPRequestHandler):
                             edits={(kind,k):None for (kind,k),a in owners(room,idx).items() if a==author(player)}
                         record(room,idx,player,edits)
                         if not edits: notice='내가 표시한 내용이 없어요.'
+                    elif action=='/clearMyShared':
+                        assert room['mode']=='coop'
+                        mine=author(player)
+                        edits={('edge',k):None for k,v in board.items() if len(v)==3 and v[2] is True and owners(room,idx).get(('edge',k))==mine}
+                        record(room,idx,player,edits)
+                        if not edits: notice='내 공용 표시가 없어요.'
                     elif action=='/fill':
                         cells=d['cells'];n=room['n'];assert isinstance(cells,list) and len(cells)<=n*n
                         edits={}
                         for cell in cells:
                             r,c,value=cell
-                            assert type(r) is int and type(c) is int and type(value) is int and 0<=r<n and 0<=c<n and value in (0,1,2)
+                            assert type(r) is int and type(c) is int and type(value) is int and 0<=r<n and 0<=c<n and 0<=value<=FILL_MAX
                             edits['fill',f'{r},{c}']=value or None
                         record(room,idx,player,edits)
                     else:
