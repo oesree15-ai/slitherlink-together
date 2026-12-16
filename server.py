@@ -170,7 +170,7 @@ def contribution(room):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'version':29,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':30,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],
             'owners':{kind:{k:a for (t,k),a in owners(room,idx).items() if t==kind} for kind in ('edge','fill')},'myOwner':author(room['players'][p]),'epoch':room['epochs'][idx],'p':p,'count':count,
@@ -178,6 +178,8 @@ def view(room,p,now):
             'emergency':dict(room['emergency']) if room.get('emergency',{}).get('until',0)>now else None,
             'emergencyCooldown':max(0,room.get('emergency',{}).get('at',0)+12-now),
             'rematchReady':sorted(room.get('ready',set())),'rematchGenerating':room.get('generating',False),
+            'rematchSeconds':max(0,int(room['readyDeadline']-now+0.999)) if room.get('readyDeadline') is not None else None,
+            'rematchError':room.get('rematchError',''),
             'canUndo':bool(room['players'][p]['undo']),'canRedo':bool(room['players'][p]['redo']),
             'canPlay':bool(room['start'] and room['winner'] is None and (room['mode']=='coop' or count==room['capacity'])),
             'elapsed':int(room.get('end',now)-room['start']) if room['start'] else 0,
@@ -192,6 +194,51 @@ def finish_if_solved(room,p,now):
             room['winner']='coop' if room['mode']=='coop' else p
             room['end']=now
     return room['winner'] is not None
+
+# The server owns the countdown so closing the result dialog does not stop it.
+REMATCH_WAIT=30
+
+def schedule_rematch(code,room,delay):
+    # Called with lock held; superseded timers cannot start another round.
+    old=room.pop('readyTimer',None)
+    if old:old.cancel()
+    marker=object();room['readyMarker']=marker
+    room['readyDeadline']=time.time()+delay
+    room.pop('rematchError',None)
+    timer=threading.Timer(delay,run_rematch,args=(code,room,room.get('round',1),marker))
+    timer.daemon=True;room['readyTimer']=timer;timer.start()
+
+def run_rematch(code,room,round_no,marker):
+    with lock:
+        if rooms.get(code) is not room or room.get('round',1)!=round_no or room.get('readyMarker') is not marker or room['winner'] is None or room.get('generating'):return
+        room.pop('readyTimer',None);room.pop('readyDeadline',None);room.pop('readyMarker',None)
+        if not room.get('ready'):return
+        room['generating']=True;n=room['n'];difficulty=room['difficulty']
+    try:
+        clues=puzzle(n,difficulty)
+    except GenerationError as e:
+        with lock:
+            room['generating']=False
+            if rooms.get(code) is room and room.get('ready'):
+                schedule_rematch(code,room,5)
+                room['rematchError']='퍼즐 생성 지연 · 자동 재시도 중'
+        return
+    except Exception:
+        traceback.print_exc()
+        with lock:
+            room['generating']=False;room['rematchError']='퍼즐 생성 실패 · 준비완료를 다시 눌러 주세요.'
+        return
+    with lock:
+        if rooms.get(code) is not room or room.get('round',1)!=round_no:return
+        now=time.time();room['generating']=False;room['ready']=set();room['round']=round_no+1
+        room.pop('rematchError',None)
+        room['clues']=clues;room['boards']=[{} for _ in room['players']];room['fills']=[{} for _ in room['players']];room['owners']=[{} for _ in room['players']]
+        room['epochs']=[e+1 for e in room['epochs']];room['revisions']=[{} for _ in room['players']];room['serial']=0
+        for x in room['players']:
+            if x:x['undo'].clear();x['redo'].clear();x['requests'].clear()
+        room['winner']=None;room.pop('end',None);room.pop('emergency',None)
+        # Keep the existing race rule: clues remain hidden until everyone is connected.
+        room['start']=now if room['mode']=='coop' or active_count(room,now)==room['capacity'] else None
 
 class Handler(BaseHTTPRequestHandler):
     def _write(self,b,status,content_type):
@@ -210,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
         self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/version':
-            self._write(b'{"version":29}',200,'application/json')
+            self._write(b'{"version":30}',200,'application/json')
         elif self.path.split('?')[0]=='/':
             self._write(Path(__file__).with_name('index.html').read_bytes(),200,'text/html; charset=utf-8')
         else:self._write(b'{}',404,'application/json')
@@ -253,7 +300,7 @@ class Handler(BaseHTTPRequestHandler):
             room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'owners':[restored_owners]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None}
             if solved(board,clues):room['winner']='coop';room['end']=now
             rooms[code]=room
-            return self.send({'code':code,'token':player['token'],'version':29})
+            return self.send({'code':code,'token':player['token'],'version':30})
     def rematch(self,d):
         code=d['code'].upper()
         with lock:
@@ -264,26 +311,15 @@ class Handler(BaseHTTPRequestHandler):
             now=time.time();player=room['players'][p];player['seen']=now;player['active']=True
             if d.get('round')!=room.get('round',1) or room['winner'] is None or room.get('generating'):
                 return self.send(view(room,p,now))
-            ready=room.setdefault('ready',set());ready.add(p)
+            ready=room.setdefault('ready',set())
+            newly_ready=p not in ready
+            ready.add(p)
             active={i for i,x in enumerate(room['players']) if player_active(x,now)}
             required=set(range(room['capacity'])) if room['mode']=='race' else active
-            if not required.issubset(ready & active):return self.send(view(room,p,now))
-            room['generating']=True;n=room['n'];difficulty=room['difficulty']
-        try:
-            clues=puzzle(n,difficulty)
-        except Exception:
-            with lock:
-                room['generating']=False
-            raise
-        with lock:
-            now=time.time();room['generating']=False;room['ready']=set();room['round']=room.get('round',1)+1
-            room['clues']=clues;room['boards']=[{} for _ in room['players']];room['fills']=[{} for _ in room['players']];room['owners']=[{} for _ in room['players']]
-            room['epochs']=[e+1 for e in room['epochs']];room['revisions']=[{} for _ in room['players']];room['serial']=0
-            for x in room['players']:
-                if x:x['undo'].clear();x['redo'].clear();x['requests'].clear()
-            room['winner']=None;room.pop('end',None);room.pop('emergency',None)
-            # Race clues remain hidden if a player disconnected during generation.
-            room['start']=now if room['mode']=='coop' or active_count(room,now)==room['capacity'] else None
+            if required.issubset(ready & active):
+                schedule_rematch(code,room,0)
+            elif newly_ready or room.get('readyDeadline') is None:
+                schedule_rematch(code,room,REMATCH_WAIT)
             return self.send(view(room,p,now))
 
     def _post(self):
