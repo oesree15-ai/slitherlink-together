@@ -2,7 +2,10 @@ services:
   - type: web
     name: loop-together
     runtime: python
-    buildCommand: python -m py_compile server.py
+    buildCommand: pip install -r requirements.txt && python -m py_compile server.py
     startCommand: python server.py
     plan: free
     healthCheckPath: /
+    envVars:
+      - key: DATABASE_URL
+        sync: false

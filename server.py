@@ -1,3 +1,6 @@
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit, parse_qs
 import json, secrets, hashlib, time, threading, os, subprocess, tempfile, shutil, traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -85,10 +88,25 @@ def client_id(d):
     c=d.get('client')
     return c if isinstance(c,str) and 16<=len(c)<=128 else None
 
+def authenticated_slot(room,d):
+    # A reconnect must prove ownership of its original token. Never choose a
+    # different slot based on a browser ID when a token is missing or stale.
+    tok=d.get('token')
+    if not isinstance(tok,str) or not tok:return None
+    p=next((i for i,x in enumerate(room['players']) if x and x['token']==tok),None)
+    if p is None:return None
+    if 'p' in d and (type(d['p']) is not int or d['p']!=p):return None
+    c=client_id(d)
+    if 'client' in d and (not c or room['players'][p]['client']!=c):return None
+    return p
+
+def session_info(code,player,p):
+    return {'code':code,'token':player['token'],'p':p,'version':35}
+
 # History is private to each player; logical revision IDs protect against
 # undoing another player's subsequent edits on the same edge or cell.
 HISTORY_LIMIT=150
-# Fill codes: 1/2 legacy colors, 3 translucent red, 4..19 emoji stamps.
+# Fill codes: 1/2 legacy colors, 3 translucent red, 4 eye marker, 5..19 legacy stamps (rendered as eye in V35).
 FILL_MAX=19
 
 def history_state(room,idx,kind):
@@ -170,7 +188,7 @@ def contribution(room):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'version':30,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':35,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],
             'owners':{kind:{k:a for (t,k),a in owners(room,idx).items() if t==kind} for kind in ('edge','fill')},'myOwner':author(room['players'][p]),'epoch':room['epochs'][idx],'p':p,'count':count,
@@ -179,7 +197,7 @@ def view(room,p,now):
             'emergencyCooldown':max(0,room.get('emergency',{}).get('at',0)+12-now),
             'rematchReady':sorted(room.get('ready',set())),'rematchGenerating':room.get('generating',False),
             'rematchSeconds':max(0,int(room['readyDeadline']-now+0.999)) if room.get('readyDeadline') is not None else None,
-            'rematchError':room.get('rematchError',''),
+            'rematchError':room.get('rematchError',''),'rankEligible':room.get('rankEligible',True),'rankError':room.get('rankError',False),'rankPending':room.get('rankPending',False),
             'canUndo':bool(room['players'][p]['undo']),'canRedo':bool(room['players'][p]['redo']),
             'canPlay':bool(room['start'] and room['winner'] is None and (room['mode']=='coop' or count==room['capacity'])),
             'elapsed':int(room.get('end',now)-room['start']) if room['start'] else 0,
@@ -187,12 +205,107 @@ def view(room,p,now):
             'participants':[{'p':i,'active':player_active(x,now),'joined':x is not None} for i,x in enumerate(room['players'])],
             'opponents':[{'p':i,'lines':sum(v[0]==1 for v in room['boards'][i].values()),'active':player_active(x,now)} for i,x in enumerate(room['players']) if i!=p and x is not None] if room['mode']=='race' else []}
 
+# Supabase is the authoritative store when DATABASE_URL is set. No silent
+# fallback on connection failure: temporary records must not look permanent.
+DATABASE_URL=os.environ.get('DATABASE_URL','').strip()
+RANK_DB=os.environ.get('LEADERBOARD_DB',str(Path(__file__).with_name('leaderboard.sqlite3')))
+RANK_EXECUTOR=ThreadPoolExecutor(max_workers=1,thread_name_prefix='rank-save')
+RANK_LOCK=threading.Lock()
+RANK_CACHE={}
+RANK_SCHEMA_READY=False
+RANK_TABLE='loop_private.records' if DATABASE_URL else 'records'
+
+def rank_connection():
+    if DATABASE_URL:
+        import psycopg
+        db=psycopg.connect(DATABASE_URL,connect_timeout=5,sslmode='require')
+    else:
+        db=sqlite3.connect(RANK_DB,timeout=2)
+    try:
+        if DATABASE_URL:
+            db.execute("SET statement_timeout = '5s'")
+            db.execute("SET lock_timeout = '3s'")
+        return db
+    except Exception:
+        db.close();raise
+
+def rank_schema(db):
+    global RANK_SCHEMA_READY
+    if RANK_SCHEMA_READY:return
+    if DATABASE_URL:
+        db.execute('CREATE SCHEMA IF NOT EXISTS loop_private')
+    db.execute(f'CREATE TABLE IF NOT EXISTS {RANK_TABLE} (id TEXT PRIMARY KEY, mode TEXT NOT NULL, n INTEGER NOT NULL, difficulty TEXT NOT NULL, elapsed_ms BIGINT NOT NULL, participants INTEGER NOT NULL, finished BIGINT NOT NULL)')
+    db.execute(f'CREATE INDEX IF NOT EXISTS rank_order ON {RANK_TABLE}(mode,n,difficulty,elapsed_ms,finished)')
+    if DATABASE_URL:
+        db.execute(f'ALTER TABLE {RANK_TABLE} ENABLE ROW LEVEL SECURITY')
+    db.commit()
+    RANK_SCHEMA_READY=True
+
+def rank_write(entry):
+    with RANK_LOCK:
+        db=rank_connection()
+        try:
+            rank_schema(db)
+            marker='%s' if DATABASE_URL else '?'
+            db.execute(f'INSERT INTO {RANK_TABLE} (id,mode,n,difficulty,elapsed_ms,participants,finished) VALUES ({",".join([marker]*7)}) ON CONFLICT(id) DO NOTHING',entry)
+            db.commit()
+            RANK_CACHE.pop(tuple(entry[1:4]),None)
+        finally:db.close()
+
+def rank_save_job(room,round_no,entry):
+    # Retries reuse the same ID, so an ambiguous commit cannot duplicate a record.
+    ok=False
+    for attempt in range(3):
+        try:
+            rank_write(entry);ok=True;break
+        except Exception as exc:
+            # Never log exception text: a connection error can contain credentials.
+            print('Leaderboard write failed:',type(exc).__name__,flush=True)
+            if attempt<2:time.sleep(2**attempt)
+    with lock:
+        if room.get('round',1)==round_no:
+            room['rankPending']=False
+            room['rankError']=not ok
+
+def save_rank(room,now):
+    if not room.get('rankEligible',True):return
+    entry=(secrets.token_hex(16),room['mode'],room['n'],room['difficulty'],max(0,int((now-room['start'])*1000)),len(room.get('roundPlayers',set())) or 1,int(now))
+    room['rankPending']=True
+    RANK_EXECUTOR.submit(rank_save_job,room,room.get('round',1),entry)
+
+def read_rank(mode,n,difficulty):
+    assert mode in ('coop','race') and difficulty in ('normal','hard') and (n in (15,20,25,30) or (n==10 and mode=='race' and difficulty=='normal'))
+    key=(mode,n,difficulty)
+    with RANK_LOCK:
+        cached=RANK_CACHE.get(key)
+        if cached and time.monotonic()-cached[0]<10:return cached[1]
+        db=rank_connection()
+        try:
+            rank_schema(db)
+            marker='%s' if DATABASE_URL else '?'
+            rows=db.execute(f'SELECT elapsed_ms,participants,finished FROM {RANK_TABLE} WHERE mode={marker} AND n={marker} AND difficulty={marker} ORDER BY elapsed_ms,finished,id LIMIT 3',key).fetchall()
+            result={'records':[{'elapsed':ms//1000,'participants':count,'finished':date} for ms,count,date in rows], 'storage':'supabase' if DATABASE_URL else 'local'}
+            RANK_CACHE[key]=(time.monotonic(),result)
+            return result
+        finally:db.close()
+
+def rank_status():
+    if not DATABASE_URL:return {'configured':False,'connected':False,'storage':'local'}
+    with RANK_LOCK:
+        db=rank_connection()
+        try:
+            rank_schema(db)
+            count=db.execute(f'SELECT COUNT(*) FROM {RANK_TABLE}').fetchone()[0]
+            return {'configured':True,'connected':True,'storage':'supabase','records':count}
+        finally:db.close()
+
 def finish_if_solved(room,p,now):
     if room['start'] and room['winner'] is None:
         idx=0 if room['mode']=='coop' else p
         if solved(room['boards'][idx],room['clues']):
             room['winner']='coop' if room['mode']=='coop' else p
             room['end']=now
+            save_rank(room,now)
     return room['winner'] is not None
 
 # The server owns the countdown so closing the result dialog does not stop it.
@@ -237,6 +350,7 @@ def run_rematch(code,room,round_no,marker):
         for x in room['players']:
             if x:x['undo'].clear();x['redo'].clear();x['requests'].clear()
         room['winner']=None;room.pop('end',None);room.pop('emergency',None)
+        room['rankEligible']=True;room.pop('rankError',None);room.pop('rankPending',None);room['roundPlayers']={i for i,x in enumerate(room['players']) if player_active(x,now)}
         # Keep the existing race rule: clues remain hidden until everyone is connected.
         room['start']=now if room['mode']=='coop' or active_count(room,now)==room['capacity'] else None
 
@@ -257,7 +371,18 @@ class Handler(BaseHTTPRequestHandler):
         self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/version':
-            self._write(b'{"version":30}',200,'application/json')
+            self._write(b'{"version":35}',200,'application/json')
+        elif self.path.split('?')[0]=='/db-status':
+            try:self._write(json.dumps(rank_status()).encode(),200,'application/json')
+            except Exception as exc:
+                print('Leaderboard status failed:',type(exc).__name__,flush=True)
+                self._write(b'{"configured":true,"connected":false,"storage":"supabase"}',503,'application/json')
+        elif self.path.split('?')[0]=='/leaderboard':
+            try:
+                q=parse_qs(urlsplit(self.path).query);result=read_rank(q['mode'][0],int(q['n'][0]),q['difficulty'][0]);self._write(json.dumps(result).encode(),200,'application/json')
+            except (AssertionError,ValueError,KeyError,IndexError):self._write(b'{}',400,'application/json')
+            except Exception as exc:
+                print('Leaderboard read failed:',type(exc).__name__,flush=True);self._write(b'{}',503,'application/json')
         elif self.path.split('?')[0]=='/':
             self._write(Path(__file__).with_name('index.html').read_bytes(),200,'text/html; charset=utf-8')
         else:self._write(b'{}',404,'application/json')
@@ -297,16 +422,16 @@ class Handler(BaseHTTPRequestHandler):
             now=time.time();code=secrets.token_hex(3).upper();player=new_player(client_id(d),now)
             while code in rooms:code=secrets.token_hex(3).upper()
             slots=[None]*capacity;slots[p]=player
-            room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'owners':[restored_owners]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None}
+            room={'n':n,'mode':'coop','difficulty':difficulty,'clues':clues,'capacity':capacity,'players':slots,'boards':[board]+[{} for _ in range(capacity-1)],'fills':[fills]+[{} for _ in range(capacity-1)],'owners':[restored_owners]+[{} for _ in range(capacity-1)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now-elapsed,'winner':None,'rankEligible':False,'roundPlayers':{p}}
             if solved(board,clues):room['winner']='coop';room['end']=now
             rooms[code]=room
-            return self.send({'code':code,'token':player['token'],'version':30})
+            return self.send(session_info(code,player,p))
     def rematch(self,d):
         code=d['code'].upper()
         with lock:
             room=rooms.get(code)
             if not room:return self.send({'error':'방을 찾을 수 없습니다.'},404)
-            p=next((i for i,x in enumerate(room['players']) if x and x['token']==d.get('token')),None)
+            p=authenticated_slot(room,d)
             if p is None:return self.send({'error':'접근 권한이 없습니다.'},403)
             now=time.time();player=room['players'][p];player['seen']=now;player['active']=True
             if d.get('round')!=room.get('round',1) or room['winner'] is None or room.get('generating'):
@@ -340,38 +465,44 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     now=time.time();code=secrets.token_hex(3).upper();player=new_player(client_id(d),now)
                     while code in rooms: code=secrets.token_hex(3).upper()
-                    rooms[code]={'n':n,'mode':mode,'difficulty':difficulty,'clues':clues,'capacity':capacity,'players':[player]+[None]*(capacity-1),'boards':[{} for _ in range(capacity)],'fills':[{} for _ in range(capacity)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now if mode=='coop' else None,'winner':None}
-                return self.send({'code':code,'token':player['token']})
+                    rooms[code]={'n':n,'mode':mode,'difficulty':difficulty,'clues':clues,'capacity':capacity,'players':[player]+[None]*(capacity-1),'boards':[{} for _ in range(capacity)],'fills':[{} for _ in range(capacity)],'epochs':[0]*capacity,'revisions':[{} for _ in range(capacity)],'serial':0,'start':now if mode=='coop' else None,'winner':None,'roundPlayers':{0}}
+                return self.send(session_info(code,player,0))
             with lock:
                 now=time.time();code=d['code'].upper();room=rooms.get(code)
                 if not room:return self.send({'error':'방을 찾을 수 없습니다.'},404)
                 if action=='/join':
                     c=client_id(d);tok=d.get('token')
-                    # Same browser resumes its original slot, even if the heartbeat expired.
-                    p=next((i for i,x in enumerate(room['players']) if x and ((c and x['client']==c) or (tok and x['token']==tok))),None)
+                    # A supplied token is authoritative; never silently assign a new color.
+                    if tok:
+                        p=authenticated_slot(room,d)
+                        if p is None:return self.send({'error':'기존 색상 인증이 일치하지 않습니다. 다른 색상으로 자동 배정하지 않습니다.'},403)
+                    else:
+                        if not c:return self.send({'error':'브라우저 식별 정보가 없습니다. 새로고침해 주세요.'},400)
+                        if any(x and x['client']==c for x in room['players']):
+                            return self.send({'error':'이 브라우저에 이미 배정된 색상이 있습니다. 원래 접속했던 브라우저의 저장된 방 정보로 복귀해 주세요.'},409)
+                        p=None
                     if p is None:
                         p=next((i for i,x in enumerate(room['players']) if x is None),None)
-                        if p is None:p=next((i for i,x in enumerate(room['players']) if not player_active(x,now)),None)
-                        if p is None:return self.send({'error':'방이 가득 찼습니다. 기존 플레이어는 같은 브라우저로 접속하거나 연결 종료 후 60초 뒤 다시 시도하세요.'},409)
+                        if p is None:return self.send({'error':'모든 색상 자리가 기존 참가자에게 배정되어 있습니다. 같은 브라우저에서 복귀하거나 새 방을 만들어 주세요.'},409)
                         if room['mode']=='race' and room['start']:
                             return self.send({'error':'이미 시작한 경쟁전은 기존 참가자만 복귀할 수 있어요. 새 방을 만들어 주세요.'},409)
                         room['players'][p]=new_player(c,now)
                         room.get('ready',set()).discard(p)
                     player=room['players'][p];player['seen']=now;player['active']=True
+                    if room['winner'] is None:room.setdefault('roundPlayers',set()).add(p)
                     if room['mode']=='race' and not room['start'] and active_count(room,now)==room['capacity']:room['start']=now
-                    return self.send({'code':code,'token':player['token']})
-                p=next((i for i,x in enumerate(room['players']) if x and x['token']==d.get('token')),None)
+                    return self.send(session_info(code,player,p))
+                p=authenticated_slot(room,d)
                 if p is None:return self.send({'error':'접근 권한이 없습니다.'},403)
                 player=room['players'][p]
                 if action=='/leave':
                     room.get('ready',set()).discard(p)
-                    # A race participant may still rejoin the same round with their browser ID.
-                    if room['mode']=='race' and room['start']:
-                        player['active']=False
-                    else:room['players'][p]=None
+                    # Reserve the slot and color for the same browser for the room lifetime.
+                    player['active']=False
                     return self.send({'ok':True})
                 if action not in ('/state','/move','/clear','/clearMine','/fill','/undo','/redo','/check','/emergency','/clearMyShared'):return self.send({},404)
                 player['seen']=now;player['active']=True
+                if room['winner'] is None:room.setdefault('roundPlayers',set()).add(p)
                 if room['mode']=='race' and not room['start'] and active_count(room,now)==room['capacity']:room['start']=now
                 if action=='/emergency':
                     if now-room.get('emergency',{}).get('at',0)>=12:
