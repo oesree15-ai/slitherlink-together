@@ -1,4 +1,4 @@
-import sqlite3
+import sqlite3, gzip, copy
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit, parse_qs
 import json, secrets, hashlib, time, threading, os, subprocess, tempfile, shutil, traceback
@@ -122,7 +122,7 @@ def authenticated_slot(room,d):
     return p
 
 def session_info(code,player,p):
-    return {'code':code,'token':player['token'],'p':p,'version':36}
+    return {'code':code,'token':player['token'],'p':p,'version':37}
 
 # History is private to each player; logical revision IDs protect against
 # undoing another player's subsequent edits on the same edge or cell.
@@ -209,7 +209,7 @@ def contribution(room):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'version':36,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':37,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],
             'owners':{kind:{k:a for (t,k),a in owners(room,idx).items() if t==kind} for kind in ('edge','fill')},'myOwner':author(room['players'][p]),'epoch':room['epochs'][idx],'p':p,'count':count,
@@ -299,7 +299,7 @@ def read_rank(mode,n,difficulty):
     key=(mode,n,difficulty)
     with RANK_LOCK:
         cached=RANK_CACHE.get(key)
-        if cached and time.monotonic()-cached[0]<10:return cached[1]
+        if cached and time.monotonic()-cached[0]<60:return cached[1]
         db=rank_connection()
         try:
             rank_schema(db)
@@ -375,10 +375,40 @@ def run_rematch(code,room,round_no,marker):
         # Keep the existing race rule: clues remain hidden until everyone is connected.
         room['start']=now if room['mode']=='coop' or active_count(room,now)==room['capacity'] else None
 
+# Each authenticated player has one acknowledged snapshot. A missing or stale
+# acknowledgement (lost response, another tab, reload) always receives a full view.
+def sync_view(player,base,obj):
+    current=copy.deepcopy(obj)
+    old=player.get('_sync_snapshot')
+    revision=secrets.token_hex(8)
+    player['_sync_snapshot']=(revision,current)
+    full={**current,'syncRevision':revision}
+    if not old or base!=old[0]:return full
+    previous=old[1]
+    before={'board':previous['board'],'fills':previous['fills'],**{'owner_'+k:v for k,v in previous['owners'].items()}}
+    after={'board':current['board'],'fills':current['fills'],**{'owner_'+k:v for k,v in current['owners'].items()}}
+    maps={}
+    for k,b in after.items():
+        a=before[k];change={key:v for key,v in b.items() if key not in a or a[key]!=v}
+        change.update({key:None for key in a if key not in b})
+        if change:maps[k]=change
+    skip={'board','fills','owners'}
+    changes={k:v for k,v in current.items() if k not in skip and (k not in previous or previous[k]!=v)}
+    removed=[k for k in previous if k not in current and k not in skip]
+    delta={'syncBase':base,'syncRevision':revision,'p':current['p'],'changes':changes,'maps':maps,'removed':removed}
+    # A wipe or round transition can be smaller as a full snapshot.
+    return delta if len(json.dumps(delta,separators=(',',':')))<len(json.dumps(full,separators=(',',':'))) else full
+
 class Handler(BaseHTTPRequestHandler):
     def _write(self,b,status,content_type):
         try:
+            compressed=False
+            if len(b)>=256 and 'gzip' in self.headers.get('Accept-Encoding','').lower():
+                z=gzip.compress(b,compresslevel=3)
+                if len(z)<len(b):b=z;compressed=True
             self.send_response(status)
+            self.send_header('Vary','Accept-Encoding')
+            if compressed:self.send_header('Content-Encoding','gzip')
             self.send_header('Content-Type',content_type)
             self.send_header('Cache-Control','no-store')
             self.send_header('Content-Length',str(len(b)))
@@ -389,10 +419,13 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection=True
     def send(self,obj,status=200):
         # Serialize a stable snapshot while holding the room lock; write after release.
-        self._response=(json.dumps(obj).encode(),status,'application/json; charset=utf-8')
+        context=getattr(self,'_sync_context',None)
+        if status==200 and context is not None and 'board' in obj and 'owners' in obj:
+            obj=sync_view(*context,obj)
+        self._response=(json.dumps(obj,separators=(',',':'),ensure_ascii=False).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/version':
-            self._write(b'{"version":36}',200,'application/json')
+            self._write(b'{"version":37}',200,'application/json')
         elif self.path.split('?')[0]=='/db-status':
             try:self._write(json.dumps(rank_status()).encode(),200,'application/json')
             except Exception as exc:
@@ -409,6 +442,7 @@ class Handler(BaseHTTPRequestHandler):
         else:self._write(b'{}',404,'application/json')
     def do_POST(self):
         self._response=None
+        self._sync_context=None
         self._post()
         if self._response is not None:self._write(*self._response)
     def restore(self,d):
@@ -455,6 +489,7 @@ class Handler(BaseHTTPRequestHandler):
             p=authenticated_slot(room,d)
             if p is None:return self.send({'error':'접근 권한이 없습니다.'},403)
             now=time.time();player=room['players'][p];player['seen']=now;player['active']=True
+            if isinstance(d.get('syncBase'),str):self._sync_context=(player,d['syncBase'])
             if d.get('round')!=room.get('round',1) or room['winner'] is None or room.get('generating'):
                 return self.send(view(room,p,now))
             ready=room.setdefault('ready',set())
@@ -516,6 +551,7 @@ class Handler(BaseHTTPRequestHandler):
                 p=authenticated_slot(room,d)
                 if p is None:return self.send({'error':'접근 권한이 없습니다.'},403)
                 player=room['players'][p]
+                if isinstance(d.get('syncBase'),str):self._sync_context=(player,d['syncBase'])
                 if action=='/leave':
                     room.get('ready',set()).discard(p)
                     # Reserve the slot and color for the same browser for the room lifetime.
