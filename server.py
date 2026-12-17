@@ -73,9 +73,8 @@ def solved(board, clues):
     es={tuple([k.split(',')[0],*map(int,k.split(',')[1:])]) for k,v in board.items() if v[0]==1}
     return valid_loop(es) and all(sum(x in es for x in [('h',r,c),('h',r+1,c),('v',r,c),('v',r,c+1)])==v for r,row in enumerate(clues) for c,v in enumerate(row) if v is not None)
 def check_marks(room, board):
-    # Only report whether existing edge marks disagree with the solution.
-    # Never return the solution, wrong edge locations, or a count to clients.
-    if not board:return 'clear'
+    # Return adjacent cell indices only; never transmit the solution.
+    if not board:return 'clear', []
     if 'checkSolution' not in room:
         n=room['n'];clues=room['clues']
         raw=''.join('.' if v is None else str(v) for row in clues for v in row)
@@ -83,15 +82,21 @@ def check_marks(room, board):
             init_generator()
             result=subprocess.run([str(GEN_BIN),'solve',str(n)],input=raw+'\n',capture_output=True,text=True,timeout=3,check=True)
             bits=result.stdout.strip()
-            if len(bits)!=2*n*(n+1) or set(bits)-{'0','1'}:return 'unavailable'
+            if len(bits)!=2*n*(n+1) or set(bits)-{'0','1'}:return 'unavailable', []
             edges=[f'h,{r},{c}' for r in range(n+1) for c in range(n)]+[f'v,{r},{c}' for r in range(n) for c in range(n+1)]
             solution={k for k,b in zip(edges,bits) if b=='1'}
-            if not solved({k:[1,0] for k in solution},clues):return 'unavailable'
+            if not solved({k:[1,0] for k in solution},clues):return 'unavailable', []
             room['checkSolution']=solution
         except (OSError,subprocess.SubprocessError,RuntimeError):
-            return 'unavailable'
+            return 'unavailable', []
     solution=room['checkSolution']
-    return 'wrong' if any((v[0]==1)!=(k in solution) for k,v in board.items()) else 'clear'
+    n=room['n'];cells=set()
+    for k,v in board.items():
+        if (v[0]==1)==(k in solution):continue
+        direction,r,c=k.split(',');r=int(r);c=int(c)
+        for y,x in ([(r-1,c),(r,c)] if direction=='h' else [(r,c-1),(r,c)]):
+            if 0<=y<n and 0<=x<n:cells.add(y*n+x)
+    return ('wrong' if cells else 'clear'),sorted(cells)
 
 # Fixed player slots keep colors and race boards stable across reconnects.
 OFFLINE_AFTER=60
@@ -122,7 +127,7 @@ def authenticated_slot(room,d):
     return p
 
 def session_info(code,player,p):
-    return {'code':code,'token':player['token'],'p':p,'version':37}
+    return {'code':code,'token':player['token'],'p':p,'version':39}
 
 # History is private to each player; logical revision IDs protect against
 # undoing another player's subsequent edits on the same edge or cell.
@@ -209,7 +214,7 @@ def contribution(room):
 def view(room,p,now):
     idx=0 if room['mode']=='coop' else p
     count=active_count(room,now)
-    return {'version':37,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
+    return {'version':39,'n':room['n'],'difficulty':room['difficulty'],'mode':room['mode'],'capacity':room['capacity'],
             'clues':room['clues'] if room['start'] else [[None]*room['n'] for _ in range(room['n'])],
             'board':room['boards'][idx],'fills':room['fills'][idx],
             'owners':{kind:{k:a for (t,k),a in owners(room,idx).items() if t==kind} for kind in ('edge','fill')},'myOwner':author(room['players'][p]),'epoch':room['epochs'][idx],'p':p,'count':count,
@@ -425,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
         self._response=(json.dumps(obj,separators=(',',':'),ensure_ascii=False).encode(),status,'application/json; charset=utf-8')
     def do_GET(self):
         if self.path.split('?')[0]=='/version':
-            self._write(b'{"version":37}',200,'application/json')
+            self._write(b'{"version":39}',200,'application/json')
         elif self.path.split('?')[0]=='/db-status':
             try:self._write(json.dumps(rank_status()).encode(),200,'application/json')
             except Exception as exc:
@@ -619,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
                     finish_if_solved(room,p,now)
                 result=view(room,p,now)
                 if action=='/check' and room['start'] and room['winner'] is None:
-                    result['checkStatus']=check_marks(room,board)
+                    result['checkStatus'],result['checkCells']=check_marks(room,board)
                 if notice:result['notice']=notice
                 return self.send(result)
         except GenerationError as e:self.send({'error':str(e)},503)
